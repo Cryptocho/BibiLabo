@@ -1,0 +1,747 @@
+#include "../api.h"
+
+#include <QMetaObject>
+#include <QString>
+
+#include <openssl/crypto.h>
+#include <openssl/ssl.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <netdb.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <fcntl.h>
+
+namespace {
+
+constexpr std::size_t kPrefaceSize = 71;
+constexpr std::size_t kAudioMaxFrame = 1U * 1024U * 1024U;
+constexpr std::size_t kVideoMaxFrame = 8U * 1024U * 1024U;
+constexpr std::size_t kAudioQueueLimit = 2U * 1024U * 1024U;
+constexpr std::size_t kVideoQueueLimit = 24U * 1024U * 1024U;
+constexpr std::size_t kAudioReceiveLimit = 4U * 1024U * 1024U;
+constexpr std::size_t kVideoReceiveLimit = 24U * 1024U * 1024U;
+constexpr std::size_t kAudioQueueFrameLimit = 1024;
+constexpr std::size_t kVideoQueueFrameLimit = 512;
+constexpr char kAdmissionMagic[] = "BBL1";
+
+bool validHex(const QByteArray &text)
+{
+    if (text.size() != 64)
+        return false;
+    for (const char c : text) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+              || (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    return true;
+}
+
+QByteArray lowerHex(QByteArray value)
+{
+    for (char &c : value) {
+        if (c >= 'A' && c <= 'F')
+            c = static_cast<char>(c - 'A' + 'a');
+    }
+    return value;
+}
+
+int laneForTrack(Track track)
+{
+    return track == Track::Video ? 1 : 0;
+}
+
+std::size_t maxFrameForTrack(Track track)
+{
+    return laneForTrack(track) == 1 ? kVideoMaxFrame : kAudioMaxFrame;
+}
+
+bool validTrackByte(quint8 value)
+{
+    return value <= static_cast<quint8>(Track::System);
+}
+
+int waitForFd(int fd, short events, int timeoutMs, const std::atomic_bool &stopping)
+{
+    pollfd pfd{fd, events, 0};
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(timeoutMs);
+    while (!stopping.load(std::memory_order_relaxed)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            return 0;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - now).count();
+        const int result = ::poll(&pfd, 1, static_cast<int>(std::max<std::int64_t>(1, remaining)));
+        if (result > 0)
+            return pfd.revents;
+        if (result == 0)
+            return 0;
+        if (errno != EINTR)
+            return -1;
+    }
+    return -1;
+}
+
+int connectToRelay(const QString &host, quint16 port, const std::atomic_bool &stopping)
+{
+    const QByteArray hostUtf8 = host.toUtf8();
+    const QByteArray portUtf8 = QByteArray::number(port);
+    addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    addrinfo *addresses = nullptr;
+    if (::getaddrinfo(hostUtf8.constData(), portUtf8.constData(), &hints, &addresses) != 0)
+        return -1;
+
+    int connected = -1;
+    for (addrinfo *address = addresses; address && !stopping.load(); address = address->ai_next) {
+        const int fd = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (fd < 0)
+            continue;
+        const int oldFlags = ::fcntl(fd, F_GETFL, 0);
+        if (oldFlags < 0 || ::fcntl(fd, F_SETFL, oldFlags | O_NONBLOCK) < 0) {
+            ::close(fd);
+            continue;
+        }
+        int result = ::connect(fd, address->ai_addr, address->ai_addrlen);
+        if (result < 0 && errno == EINPROGRESS) {
+            const int events = waitForFd(fd, POLLOUT, 3000, stopping);
+            int socketError = 0;
+            socklen_t errorSize = sizeof(socketError);
+            if (events <= 0 || ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorSize) < 0
+                || socketError != 0) {
+                ::close(fd);
+                continue;
+            }
+            result = 0;
+        }
+        if (result == 0) {
+            connected = fd;
+            break;
+        }
+        ::close(fd);
+    }
+    ::freeaddrinfo(addresses);
+    return connected;
+}
+
+bool sendAll(int fd, const char *data, std::size_t length, const std::atomic_bool &stopping)
+{
+    std::size_t offset = 0;
+    while (offset < length && !stopping.load(std::memory_order_relaxed)) {
+        const ssize_t sent = ::send(fd, data + offset, length - offset, MSG_NOSIGNAL);
+        if (sent > 0) {
+            offset += static_cast<std::size_t>(sent);
+            continue;
+        }
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (waitForFd(fd, POLLOUT, 2000, stopping) > 0)
+                continue;
+        }
+        return false;
+    }
+    return offset == length;
+}
+
+unsigned int pskClientCallback(SSL *ssl, const char *, char *identity,
+                               unsigned int maxIdentityLength, unsigned char *psk,
+                               unsigned int maxPskLength)
+{
+    constexpr char kIdentity[] = "bibilabo";
+    auto *key = static_cast<const std::array<unsigned char, 32> *>(SSL_get_app_data(ssl));
+    if (!key || maxIdentityLength < sizeof(kIdentity) || maxPskLength < key->size())
+        return 0;
+    std::memcpy(identity, kIdentity, sizeof(kIdentity));
+    std::memcpy(psk, key->data(), key->size());
+    return static_cast<unsigned int>(key->size());
+}
+
+unsigned int pskServerCallback(SSL *ssl, const char *identity, unsigned char *psk,
+                               unsigned int maxPskLength)
+{
+    auto *key = static_cast<const std::array<unsigned char, 32> *>(SSL_get_app_data(ssl));
+    if (!key || !identity || std::strcmp(identity, "bibilabo") != 0
+        || maxPskLength < key->size())
+        return 0;
+    std::memcpy(psk, key->data(), key->size());
+    return static_cast<unsigned int>(key->size());
+}
+
+SSL_CTX *makeClientContext()
+{
+    SSL_CTX *context = SSL_CTX_new(TLS_method());
+    if (!context)
+        return nullptr;
+    if (SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION) != 1
+        || SSL_CTX_set_max_proto_version(context, TLS1_2_VERSION) != 1
+        || SSL_CTX_set_cipher_list(context, "PSK-AES128-GCM-SHA256") != 1) {
+        SSL_CTX_free(context);
+        return nullptr;
+    }
+    SSL_CTX_set_psk_client_callback(context, pskClientCallback);
+    SSL_CTX_set_psk_server_callback(context, pskServerCallback);
+    SSL_CTX_set_options(context, SSL_OP_NO_TICKET);
+    return context;
+}
+
+bool finishTlsHandshake(SSL *ssl, int fd, bool asServer, const std::atomic_bool &stopping)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (!stopping.load(std::memory_order_relaxed)
+           && std::chrono::steady_clock::now() < deadline) {
+        const int result = asServer ? SSL_accept(ssl) : SSL_connect(ssl);
+        if (result == 1)
+            return true;
+        const int error = SSL_get_error(ssl, result);
+        short events = 0;
+        if (error == SSL_ERROR_WANT_READ)
+            events = POLLIN;
+        else if (error == SSL_ERROR_WANT_WRITE)
+            events = POLLOUT;
+        else {
+            return false;
+        }
+        const int ready = waitForFd(fd, events, 500, stopping);
+        if (ready < 0 || (ready & (POLLERR | POLLHUP | POLLNVAL)))
+            return false;
+    }
+    return false;
+}
+
+QByteArray makeAdmissionPreface(const QByteArray &token, int lane, bool sideB)
+{
+    QByteArray preface;
+    preface.reserve(static_cast<int>(kPrefaceSize));
+    preface.append(kAdmissionMagic, 4);
+    preface.append(char(1)); // protocol version
+    preface.append(static_cast<char>(lane));
+    preface.append(sideB ? char(1) : char(0));
+    preface.append(token);
+    return preface;
+}
+
+} // namespace
+
+struct Link::Impl {
+    struct Delivery {
+        Track track;
+        QByteArray payload;
+    };
+
+    struct Lane {
+        std::thread worker;
+        std::deque<QByteArray> transmit;
+        std::size_t transmitBytes = 0;
+        std::deque<Delivery> receive;
+        std::size_t receiveBytes = 0;
+        bool deliveryScheduled = false;
+        bool connected = false;
+    };
+
+    explicit Impl(Link *owner) : q(owner) {}
+
+    Link *q;
+    std::mutex mutex;
+    std::condition_variable deliverySpace;
+    std::array<Lane, 2> lanes;
+    std::atomic_bool stopping{true};
+    bool reportedOnline = false;
+
+    static std::size_t deliveryCharge(const Delivery &delivery)
+    {
+        return static_cast<std::size_t>(delivery.payload.size()) + 5U;
+    }
+
+    static void discardOldestVideoFrame(Lane &lane)
+    {
+        auto oldestFrame = std::find_if(lane.transmit.begin(), lane.transmit.end(),
+                                        [](const QByteArray &frame) { return frame.size() > 5; });
+        if (oldestFrame == lane.transmit.end())
+            oldestFrame = lane.transmit.begin();
+        if (oldestFrame != lane.transmit.end()) {
+            lane.transmitBytes -= static_cast<std::size_t>(oldestFrame->size());
+            lane.transmit.erase(oldestFrame);
+        }
+    }
+
+    static void discardOldestVideoDelivery(Lane &lane)
+    {
+        auto oldestFrame = std::find_if(lane.receive.begin(), lane.receive.end(),
+                                        [](const Delivery &delivery) {
+            return !delivery.payload.isEmpty();
+        });
+        if (oldestFrame == lane.receive.end())
+            oldestFrame = lane.receive.begin();
+        if (oldestFrame != lane.receive.end()) {
+            lane.receiveBytes -= deliveryCharge(*oldestFrame);
+            lane.receive.erase(oldestFrame);
+        }
+    }
+
+    void postError(const QString &message)
+    {
+        QMetaObject::invokeMethod(q, [owner = q, message] { emit owner->error(message); },
+                                  Qt::QueuedConnection);
+    }
+
+    void updateConnection(int laneIndex, bool value)
+    {
+        bool changed = false;
+        bool nowOnline = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            lanes[laneIndex].connected = value;
+            nowOnline = lanes[0].connected && lanes[1].connected;
+            changed = nowOnline != reportedOnline;
+            reportedOnline = nowOnline;
+        }
+        if (changed) {
+            QMetaObject::invokeMethod(q, [owner = q, nowOnline] {
+                emit owner->online(nowOnline);
+            }, Qt::QueuedConnection);
+        }
+    }
+
+    void drainDeliveries(int laneIndex)
+    {
+        constexpr int kMaxPacketsPerTurn = 32;
+        for (int count = 0; count < kMaxPacketsPerTurn; ++count) {
+            Delivery delivery;
+            bool haveDelivery = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                Lane &lane = lanes[laneIndex];
+                if (!lane.receive.empty()) {
+                    delivery = std::move(lane.receive.front());
+                    lane.receive.pop_front();
+                    lane.receiveBytes -= deliveryCharge(delivery);
+                    haveDelivery = true;
+                } else {
+                    lane.deliveryScheduled = false;
+                }
+            }
+            deliverySpace.notify_all();
+            if (!haveDelivery)
+                return;
+            emit q->received(delivery.track, delivery.payload);
+        }
+
+        bool scheduleAgain = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            Lane &lane = lanes[laneIndex];
+            if (lane.receive.empty())
+                lane.deliveryScheduled = false;
+            else
+                scheduleAgain = true;
+        }
+        if (scheduleAgain) {
+            QMetaObject::invokeMethod(q, [this, laneIndex] { drainDeliveries(laneIndex); },
+                                      Qt::QueuedConnection);
+        }
+    }
+
+    bool queueDelivery(int laneIndex, Track track, QByteArray payload)
+    {
+        const std::size_t charge = static_cast<std::size_t>(payload.size()) + 5U;
+        const std::size_t limit = laneIndex == 1 ? kVideoReceiveLimit : kAudioReceiveLimit;
+        bool scheduleDrain = false;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            Lane &lane = lanes[laneIndex];
+            if (laneIndex == 0) {
+                deliverySpace.wait(lock, [this, &lane, charge] {
+                    return stopping.load(std::memory_order_relaxed)
+                        || (lane.receiveBytes + charge <= kAudioReceiveLimit
+                            && lane.receive.size() < kAudioQueueFrameLimit);
+                });
+                if (stopping.load(std::memory_order_relaxed))
+                    return false;
+            } else {
+                while ((lane.receiveBytes + charge > limit
+                        || lane.receive.size() >= kVideoQueueFrameLimit)
+                       && !lane.receive.empty()) {
+                    discardOldestVideoDelivery(lane);
+                }
+            }
+            lane.receiveBytes += charge;
+            lane.receive.push_back({track, std::move(payload)});
+            if (!lane.deliveryScheduled) {
+                lane.deliveryScheduled = true;
+                scheduleDrain = true;
+            }
+        }
+        if (scheduleDrain) {
+            QMetaObject::invokeMethod(q, [this, laneIndex] { drainDeliveries(laneIndex); },
+                                      Qt::QueuedConnection);
+        }
+        return true;
+    }
+
+    bool processInput(int laneIndex, QByteArray &input)
+    {
+        while (input.size() >= 5) {
+            const auto *bytes = reinterpret_cast<const unsigned char *>(input.constData());
+            const quint8 trackValue = bytes[0];
+            const std::uint32_t length = (static_cast<std::uint32_t>(bytes[1]) << 24U)
+                | (static_cast<std::uint32_t>(bytes[2]) << 16U)
+                | (static_cast<std::uint32_t>(bytes[3]) << 8U)
+                | static_cast<std::uint32_t>(bytes[4]);
+            if (!validTrackByte(trackValue))
+                return false;
+            const Track track = static_cast<Track>(trackValue);
+            if (laneForTrack(track) != laneIndex || length > maxFrameForTrack(track))
+                return false;
+            const std::size_t total = 5U + static_cast<std::size_t>(length);
+            if (static_cast<std::size_t>(input.size()) < total)
+                return true;
+            QByteArray payload(input.constData() + 5, static_cast<int>(length));
+            input.remove(0, static_cast<int>(total));
+            if (!queueDelivery(laneIndex, track, std::move(payload)))
+                return false;
+        }
+        return true;
+    }
+
+    void runLane(int laneIndex, const QString &workerHost, quint16 workerPort,
+                 const QByteArray &workerToken, const std::array<unsigned char, 32> &workerPsk,
+                 bool workerSideB, bool &didConnect)
+    {
+        int fd = connectToRelay(workerHost, workerPort, stopping);
+        if (fd < 0)
+            return;
+        const QByteArray preface = makeAdmissionPreface(workerToken, laneIndex, workerSideB);
+        if (!sendAll(fd, preface.constData(), static_cast<std::size_t>(preface.size()), stopping)) {
+            ::close(fd);
+            return;
+        }
+
+        SSL_CTX *context = makeClientContext();
+        if (!context) {
+            ::close(fd);
+            return;
+        }
+        SSL *ssl = SSL_new(context);
+        if (!ssl) {
+            SSL_CTX_free(context);
+            ::close(fd);
+            return;
+        }
+        void *keyData = const_cast<std::array<unsigned char, 32> *>(&workerPsk);
+        SSL_set_app_data(ssl, keyData);
+        SSL_set_fd(ssl, fd);
+        const int oldFlags = ::fcntl(fd, F_GETFL, 0);
+        if (oldFlags < 0 || ::fcntl(fd, F_SETFL, oldFlags | O_NONBLOCK) < 0
+            || !finishTlsHandshake(ssl, fd, workerSideB, stopping)) {
+            SSL_free(ssl);
+            SSL_CTX_free(context);
+            ::close(fd);
+            return;
+        }
+
+        didConnect = true;
+        updateConnection(laneIndex, true);
+        bool good = true;
+        QByteArray input;
+        input.reserve(64 * 1024);
+        QByteArray currentFrame;
+        std::size_t writeOffset = 0;
+        std::array<char, 16 * 1024> readBuffer{};
+        short readInterest = POLLIN;
+        short writeInterest = POLLOUT;
+
+        while (!stopping.load(std::memory_order_relaxed) && good) {
+            bool hasQueued = !currentFrame.isEmpty();
+            if (!hasQueued) {
+                std::lock_guard<std::mutex> lock(mutex);
+                Lane &lane = lanes[laneIndex];
+                if (!lane.transmit.empty()) {
+                    currentFrame = lane.transmit.front();
+                    lane.transmit.pop_front();
+                    writeOffset = 0;
+                    hasQueued = true;
+                }
+            }
+
+            pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = readInterest;
+            if (hasQueued)
+                pfd.events |= writeInterest;
+            const bool sslReadPending = SSL_pending(ssl) > 0;
+            const int pollResult = ::poll(&pfd, 1, sslReadPending ? 0 : 10);
+            if (pollResult < 0 && errno == EINTR)
+                continue;
+            if (pollResult < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                good = false;
+                break;
+            }
+            if (pollResult == 0 && !sslReadPending)
+                continue;
+
+            if (sslReadPending || (pfd.revents & readInterest)) {
+                const int readResult = SSL_read(ssl, readBuffer.data(),
+                                                static_cast<int>(readBuffer.size()));
+                if (readResult > 0) {
+                    readInterest = POLLIN;
+                    input.append(readBuffer.data(), readResult);
+                    if (!processInput(laneIndex, input)) {
+                        good = false;
+                        break;
+                    }
+                } else {
+                    const int sslError = SSL_get_error(ssl, readResult);
+                    if (sslError == SSL_ERROR_WANT_READ)
+                        readInterest = POLLIN;
+                    else if (sslError == SSL_ERROR_WANT_WRITE)
+                        readInterest = POLLOUT;
+                    else {
+                        good = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!hasQueued) {
+                std::lock_guard<std::mutex> lock(mutex);
+                hasQueued = !lanes[laneIndex].transmit.empty();
+            }
+            if (hasQueued && (pfd.revents & writeInterest)) {
+                if (currentFrame.isEmpty()) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    Lane &lane = lanes[laneIndex];
+                    if (!lane.transmit.empty()) {
+                        currentFrame = lane.transmit.front();
+                        lane.transmit.pop_front();
+                        writeOffset = 0;
+                    }
+                }
+                if (!currentFrame.isEmpty()) {
+                    const int remaining = currentFrame.size() - static_cast<int>(writeOffset);
+                    const int writeResult = SSL_write(ssl, currentFrame.constData() + writeOffset,
+                                                      remaining);
+                    if (writeResult > 0) {
+                        writeInterest = POLLOUT;
+                        writeOffset += static_cast<std::size_t>(writeResult);
+                        if (writeOffset == static_cast<std::size_t>(currentFrame.size())) {
+                            {
+                                std::lock_guard<std::mutex> lock(mutex);
+                                lanes[laneIndex].transmitBytes -=
+                                    static_cast<std::size_t>(currentFrame.size());
+                            }
+                            currentFrame.clear();
+                            writeOffset = 0;
+                        }
+                    } else {
+                        const int sslError = SSL_get_error(ssl, writeResult);
+                        if (sslError == SSL_ERROR_WANT_WRITE)
+                            writeInterest = POLLOUT;
+                        else if (sslError == SSL_ERROR_WANT_READ)
+                            writeInterest = POLLIN;
+                        else {
+                            good = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!currentFrame.isEmpty()) {
+            std::lock_guard<std::mutex> lock(mutex);
+            lanes[laneIndex].transmitBytes -= static_cast<std::size_t>(currentFrame.size());
+        }
+        SSL_free(ssl);
+        SSL_CTX_free(context);
+        ::close(fd);
+        updateConnection(laneIndex, false);
+    }
+
+    void laneMain(int laneIndex, QString workerHost, quint16 workerPort,
+                  QByteArray workerToken, const std::array<unsigned char, 32> &workerPsk,
+                  bool workerSideB)
+    {
+        sigset_t blockedSignals;
+        ::sigemptyset(&blockedSignals);
+        ::sigaddset(&blockedSignals, SIGPIPE);
+        ::pthread_sigmask(SIG_BLOCK, &blockedSignals, nullptr);
+
+        int retryMs = 250;
+        bool reportedFailure = false;
+        while (!stopping.load(std::memory_order_relaxed)) {
+            bool didConnect = false;
+            runLane(laneIndex, workerHost, workerPort, workerToken, workerPsk,
+                    workerSideB, didConnect);
+            if (stopping.load(std::memory_order_relaxed))
+                break;
+            if (didConnect) {
+                retryMs = 250;
+                reportedFailure = false;
+            }
+            if (!reportedFailure) {
+                postError(QStringLiteral("Relay %1 stream disconnected or TLS PSK authentication failed")
+                              .arg(laneIndex == 1 ? QStringLiteral("video")
+                                                  : QStringLiteral("audio")));
+                reportedFailure = true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(retryMs));
+            retryMs = std::min(retryMs * 2, 5000);
+        }
+    }
+
+    void stop()
+    {
+        stopping.store(true, std::memory_order_relaxed);
+        deliverySpace.notify_all();
+        for (Lane &lane : lanes) {
+            if (lane.worker.joinable())
+                lane.worker.join();
+        }
+        bool wasOnline = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            wasOnline = reportedOnline;
+            reportedOnline = false;
+            for (Lane &lane : lanes) {
+                lane.connected = false;
+                lane.transmit.clear();
+                lane.transmitBytes = 0;
+                lane.receive.clear();
+                lane.receiveBytes = 0;
+                lane.deliveryScheduled = false;
+            }
+        }
+        deliverySpace.notify_all();
+        if (wasOnline) {
+            QMetaObject::invokeMethod(q, [owner = q] { emit owner->online(false); },
+                                      Qt::QueuedConnection);
+        }
+    }
+};
+
+Link::Link(QObject *parent)
+    : QObject(parent), d(new Impl(this))
+{
+}
+
+Link::~Link()
+{
+    d->stop();
+    delete d;
+}
+
+void Link::start(QString host, quint16 port, QString token, QString key, bool sideB)
+{
+    d->stop();
+    const QByteArray tokenBytes = token.toLatin1();
+    QByteArray keyBytes = key.toLatin1();
+    if (host.trimmed().isEmpty() || port == 0 || !validHex(tokenBytes) || !validHex(keyBytes)) {
+        keyBytes.fill('\0');
+        key.fill(QChar('\0'));
+        emit error(QStringLiteral("Link requires a host, non-zero port, and 64-hex token and PSK"));
+        return;
+    }
+    QByteArray normalizedToken = lowerHex(tokenBytes);
+    QByteArray decodedKey = QByteArray::fromHex(keyBytes);
+    if (decodedKey.size() != 32) {
+        OPENSSL_cleanse(decodedKey.data(), static_cast<std::size_t>(decodedKey.size()));
+        keyBytes.fill('\0');
+        key.fill(QChar('\0'));
+        emit error(QStringLiteral("Invalid 64-hex PSK"));
+        return;
+    }
+
+    std::array<unsigned char, 32> psk{};
+    std::memcpy(psk.data(), decodedKey.constData(), psk.size());
+    const QString relayHost = host.trimmed();
+    d->stopping.store(false, std::memory_order_relaxed);
+    for (int lane = 0; lane < 2; ++lane) {
+        d->lanes[lane].worker = std::thread([impl = d, lane, host = relayHost,
+                                             admissionToken = normalizedToken,
+                                             workerPsk = psk, sideB, port]() mutable {
+            impl->laneMain(lane, host, port, admissionToken, workerPsk, sideB);
+            OPENSSL_cleanse(workerPsk.data(), workerPsk.size());
+        });
+    }
+    OPENSSL_cleanse(psk.data(), psk.size());
+    OPENSSL_cleanse(decodedKey.data(), static_cast<std::size_t>(decodedKey.size()));
+    keyBytes.fill('\0');
+    key.fill(QChar('\0'));
+}
+
+void Link::send(Track track, QByteArray payload)
+{
+    const quint8 trackByte = static_cast<quint8>(track);
+    if (!validTrackByte(trackByte)) {
+        emit error(QStringLiteral("Invalid packet track"));
+        return;
+    }
+    const int laneIndex = laneForTrack(track);
+    const std::size_t maxFrame = maxFrameForTrack(track);
+    const std::size_t payloadSize = static_cast<std::size_t>(payload.size());
+    if (payloadSize > maxFrame) {
+        emit error(QStringLiteral("Packet exceeds the %1-stream frame limit")
+                       .arg(laneIndex == 1 ? QStringLiteral("video")
+                                          : QStringLiteral("audio")));
+        return;
+    }
+
+    QByteArray frame(5 + payload.size(), Qt::Uninitialized);
+    auto *bytes = reinterpret_cast<unsigned char *>(frame.data());
+    bytes[0] = trackByte;
+    const auto size32 = static_cast<std::uint32_t>(payload.size());
+    bytes[1] = static_cast<unsigned char>((size32 >> 24U) & 0xffU);
+    bytes[2] = static_cast<unsigned char>((size32 >> 16U) & 0xffU);
+    bytes[3] = static_cast<unsigned char>((size32 >> 8U) & 0xffU);
+    bytes[4] = static_cast<unsigned char>(size32 & 0xffU);
+    if (!payload.isEmpty())
+        std::memcpy(frame.data() + 5, payload.constData(), static_cast<std::size_t>(payload.size()));
+
+    bool accepted = false;
+    {
+        std::lock_guard<std::mutex> lock(d->mutex);
+        Impl::Lane &lane = d->lanes[laneIndex];
+        const bool videoStop = laneIndex == 1 && payloadSize == 0;
+        const std::size_t limit = laneIndex == 1
+            ? (videoStop ? kVideoQueueLimit : kVideoQueueLimit - 5U)
+            : kAudioQueueLimit;
+        const std::size_t frameLimit = laneIndex == 1
+            ? kVideoQueueFrameLimit : kAudioQueueFrameLimit;
+        if (!d->stopping.load(std::memory_order_relaxed)) {
+            if (laneIndex == 1) {
+                while ((lane.transmitBytes + static_cast<std::size_t>(frame.size()) > limit
+                        || lane.transmit.size() >= frameLimit)
+                       && !lane.transmit.empty()) {
+                    Impl::discardOldestVideoFrame(lane);
+                }
+            }
+            if (lane.transmitBytes + static_cast<std::size_t>(frame.size()) <= limit
+                && lane.transmit.size() < frameLimit) {
+                lane.transmitBytes += static_cast<std::size_t>(frame.size());
+                lane.transmit.push_back(std::move(frame));
+                accepted = true;
+            }
+        }
+    }
+    if (!accepted) {
+        emit error(laneIndex == 1
+                       ? QStringLiteral("Video transmit queue is full or Link is stopped")
+                       : QStringLiteral("Audio/control transmit queue is full or Link is stopped"));
+    }
+}
