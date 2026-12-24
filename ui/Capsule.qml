@@ -88,7 +88,7 @@ Window {
             }
             Text {
                 anchors.verticalCenter: parent.verticalCenter
-                text: session.online ? "已连接" : "离线"
+                text: session.connectionSummary
                 color: session.online ? "#f2f6fc" : "#bcc5d4"
                 font.family: "Noto Sans CJK SC"
                 font.pixelSize: 13
@@ -197,6 +197,26 @@ Window {
                     width: parent.keyWidth
                     height: 40
                     onClicked: session.setSystemAudio(!session.systemAudio)
+                }
+            }
+            Column {
+                width: parent.width
+                spacing: 4
+                Text {
+                    width: parent.width
+                    text: "中转：" + session.relayStatus
+                    wrapMode: Text.Wrap
+                    color: "#aeb9c9"
+                    font.family: "Noto Sans CJK SC"
+                    font.pixelSize: 12
+                }
+                Text {
+                    width: parent.width
+                    text: "对方：" + session.peerStatus
+                    wrapMode: Text.Wrap
+                    color: "#aeb9c9"
+                    font.family: "Noto Sans CJK SC"
+                    font.pixelSize: 12
                 }
             }
             Rectangle {

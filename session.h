@@ -2,12 +2,17 @@
 
 #include "api.h"
 
+#include <array>
 #include <QObject>
 #include <QString>
 
 class Session final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool online READ online NOTIFY onlineChanged)
+    Q_PROPERTY(QString identity READ identity CONSTANT)
+    Q_PROPERTY(QString connectionSummary READ connectionSummary NOTIFY connectionStatusChanged)
+    Q_PROPERTY(QString relayStatus READ relayStatus NOTIFY connectionStatusChanged)
+    Q_PROPERTY(QString peerStatus READ peerStatus NOTIFY connectionStatusChanged)
     Q_PROPERTY(bool mic READ mic NOTIFY micChanged)
     Q_PROPERTY(bool sharing READ sharing NOTIFY sharingChanged)
     Q_PROPERTY(bool systemAudio READ systemAudio NOTIFY systemAudioChanged)
@@ -23,6 +28,10 @@ public:
             QObject *parent = nullptr);
 
     bool online() const;
+    QString identity() const;
+    QString connectionSummary() const;
+    QString relayStatus() const;
+    QString peerStatus() const;
     bool mic() const;
     bool sharing() const;
     bool systemAudio() const;
@@ -42,6 +51,7 @@ public:
 
 signals:
     void onlineChanged();
+    void connectionStatusChanged();
     void micChanged();
     void sharingChanged();
     void systemAudioChanged();
@@ -54,6 +64,7 @@ signals:
 
 private:
     void setOnline(bool online);
+    void setLaneState(int lane, Link::State state);
     void setMicState(bool enabled);
     void setSharingState(bool enabled);
     void setSystemAudioState(bool enabled);
@@ -70,6 +81,9 @@ private:
     bool shareHasSentFrame_ = false;
     bool systemAudio_ = false;
     bool viewing_ = false;
+    QString identity_;
+    std::array<Link::State, 2> laneStates_{Link::State::Connecting,
+                                           Link::State::Connecting};
     float level_ = 0.0f;
     float voiceVolume_ = 1.0f;
     float systemVolume_ = 1.0f;

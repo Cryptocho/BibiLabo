@@ -28,6 +28,7 @@
 #include <climits>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -68,7 +69,7 @@ constexpr std::size_t kAudioReceiveLimit = 4U * 1024U * 1024U;
 constexpr std::size_t kVideoReceiveLimit = 24U * 1024U * 1024U;
 constexpr std::size_t kAudioQueueFrameLimit = 1024;
 constexpr std::size_t kVideoQueueFrameLimit = 512;
-constexpr char kAdmissionMagic[] = "BBL1";
+constexpr char kAdmissionMagic[] = "BBL2";
 
 int lastSocketError()
 {
@@ -306,6 +307,54 @@ bool sendAll(Socket socket, const char *data, std::size_t length,
     return offset == length;
 }
 
+enum class StatusReadResult { Byte, Timeout, Disconnected, Error, Stopped };
+
+StatusReadResult readStatusByte(Socket socket, char &value, int timeoutMs,
+                                const std::atomic_bool &stopping)
+{
+    const auto deadline = timeoutMs >= 0
+        ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs)
+        : std::chrono::steady_clock::time_point::max();
+    PollFd pfd{};
+    pfd.fd = socket;
+    pfd.events = kPollRead;
+    while (!stopping.load(std::memory_order_relaxed)) {
+        int pollTimeout = 500;
+        if (timeoutMs >= 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+                return StatusReadResult::Timeout;
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now).count();
+            pollTimeout = static_cast<int>(std::min<std::int64_t>(pollTimeout,
+                                                                  std::max<std::int64_t>(1, remaining)));
+        }
+        const int result = pollSockets(&pfd, 1, pollTimeout);
+        if (result < 0) {
+            if (isInterrupted(lastSocketError()))
+                continue;
+            return StatusReadResult::Error;
+        }
+        if (result == 0)
+            continue;
+
+        if (pfd.revents & kPollRead) {
+            const int received = ::recv(socket, &value, 1, 0);
+            if (received == 1)
+                return StatusReadResult::Byte;
+            if (received == 0)
+                return StatusReadResult::Disconnected;
+            const int error = lastSocketError();
+            if (isInterrupted(error) || wouldBlock(error))
+                continue;
+            return StatusReadResult::Error;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+            return StatusReadResult::Disconnected;
+    }
+    return StatusReadResult::Stopped;
+}
+
 unsigned int pskClientCallback(SSL *ssl, const char *, char *identity,
                                unsigned int maxIdentityLength, unsigned char *psk,
                                unsigned int maxPskLength)
@@ -384,6 +433,37 @@ QByteArray makeAdmissionPreface(const QByteArray &token, int lane, bool sideB)
     return preface;
 }
 
+const char *stateName(Link::State state)
+{
+    switch (state) {
+    case Link::State::Connecting:
+        return "Connecting";
+    case Link::State::RelayUnavailable:
+        return "RelayUnavailable";
+    case Link::State::AwaitingAdmission:
+        return "AwaitingAdmission";
+    case Link::State::WaitingPeer:
+        return "WaitingPeer";
+    case Link::State::TlsHandshake:
+        return "TlsHandshake";
+    case Link::State::Connected:
+        return "Connected";
+    case Link::State::Denied:
+        return "Denied";
+    case Link::State::Busy:
+        return "Busy";
+    case Link::State::NoAcknowledgement:
+        return "NoAcknowledgement";
+    case Link::State::Unsupported:
+        return "Unsupported";
+    case Link::State::RelayDisconnected:
+        return "RelayDisconnected";
+    case Link::State::TlsFailed:
+        return "TlsFailed";
+    }
+    return "Unknown";
+}
+
 } // namespace
 
 struct Link::Impl {
@@ -400,6 +480,8 @@ struct Link::Impl {
         std::size_t receiveBytes = 0;
         bool deliveryScheduled = false;
         bool connected = false;
+        bool stateReported = false;
+        Link::State state = Link::State::Connecting;
     };
 
     explicit Impl(Link *owner) : q(owner) {}
@@ -442,10 +524,30 @@ struct Link::Impl {
         }
     }
 
-    void postError(const QString &message)
+    void reportLaneState(int laneIndex, Link::State state)
     {
-        QMetaObject::invokeMethod(q, [owner = q, message] { emit owner->error(message); },
-                                  Qt::QueuedConnection);
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            Lane &lane = lanes[laneIndex];
+            changed = !lane.stateReported || lane.state != state;
+            if (changed) {
+                lane.state = state;
+                lane.stateReported = true;
+            }
+        }
+        if (!changed)
+            return;
+
+        const QString laneName = laneIndex == 1 ? QStringLiteral("视频") : QStringLiteral("音频");
+        const QByteArray laneUtf8 = laneName.toUtf8();
+        std::fprintf(stderr, "[BibiLabo] %s：state=%s\n",
+                     laneUtf8.constData(), stateName(state));
+        std::fflush(stderr);
+
+        QMetaObject::invokeMethod(q, [owner = q, laneIndex, state] {
+            emit owner->laneState(laneIndex, state);
+        }, Qt::QueuedConnection);
     }
 
     void updateConnection(int laneIndex, bool value)
@@ -572,24 +674,70 @@ struct Link::Impl {
                  bool workerSideB, bool &didConnect)
     {
         const Socket socket = connectToRelay(workerHost, workerPort, stopping);
-        if (socket == kInvalidSocket)
+        if (socket == kInvalidSocket) {
+            if (!stopping.load(std::memory_order_relaxed))
+                reportLaneState(laneIndex, Link::State::RelayUnavailable);
             return;
+        }
+        reportLaneState(laneIndex, Link::State::AwaitingAdmission);
+
         const QByteArray preface = makeAdmissionPreface(workerToken, laneIndex, workerSideB);
         if (!sendAll(socket, preface.constData(), static_cast<std::size_t>(preface.size()),
                      stopping)) {
             closeSocket(socket);
+            if (!stopping.load(std::memory_order_relaxed))
+                reportLaneState(laneIndex, Link::State::RelayDisconnected);
             return;
         }
+
+        char response = '\0';
+        const StatusReadResult admission = readStatusByte(socket, response, 5000, stopping);
+        if (admission != StatusReadResult::Byte || response != 'W') {
+            closeSocket(socket);
+            if (!stopping.load(std::memory_order_relaxed)) {
+                if (admission == StatusReadResult::Byte && response == 'D') {
+                    reportLaneState(laneIndex, Link::State::Denied);
+                } else if (admission == StatusReadResult::Byte && response == 'B') {
+                    reportLaneState(laneIndex, Link::State::Busy);
+                } else if (admission == StatusReadResult::Timeout) {
+                    reportLaneState(laneIndex, Link::State::NoAcknowledgement);
+                } else if (admission == StatusReadResult::Byte) {
+                    reportLaneState(laneIndex, Link::State::Unsupported);
+                } else if (admission != StatusReadResult::Stopped) {
+                    reportLaneState(laneIndex, Link::State::NoAcknowledgement);
+                }
+            }
+            return;
+        }
+        reportLaneState(laneIndex, Link::State::WaitingPeer);
+
+        const StatusReadResult pairing = readStatusByte(socket, response, -1, stopping);
+        if (pairing != StatusReadResult::Byte || response != 'P') {
+            closeSocket(socket);
+            if (!stopping.load(std::memory_order_relaxed)) {
+                if (pairing == StatusReadResult::Byte) {
+                    reportLaneState(laneIndex, Link::State::Unsupported);
+                } else {
+                    reportLaneState(laneIndex, Link::State::RelayDisconnected);
+                }
+            }
+            return;
+        }
+        reportLaneState(laneIndex, Link::State::TlsHandshake);
 
         SSL_CTX *context = makeClientContext();
         if (!context) {
             closeSocket(socket);
+            if (!stopping.load(std::memory_order_relaxed))
+                reportLaneState(laneIndex, Link::State::TlsFailed);
             return;
         }
         SSL *ssl = SSL_new(context);
         if (!ssl) {
             SSL_CTX_free(context);
             closeSocket(socket);
+            if (!stopping.load(std::memory_order_relaxed))
+                reportLaneState(laneIndex, Link::State::TlsFailed);
             return;
         }
         void *keyData = const_cast<std::array<unsigned char, 32> *>(&workerPsk);
@@ -601,10 +749,13 @@ struct Link::Impl {
             SSL_free(ssl);
             SSL_CTX_free(context);
             closeSocket(socket);
+            if (!stopping.load(std::memory_order_relaxed))
+                reportLaneState(laneIndex, Link::State::TlsFailed);
             return;
         }
 
         didConnect = true;
+        reportLaneState(laneIndex, Link::State::Connected);
         updateConnection(laneIndex, true);
         bool good = true;
         QByteArray input;
@@ -720,6 +871,8 @@ struct Link::Impl {
         SSL_CTX_free(context);
         closeSocket(socket);
         updateConnection(laneIndex, false);
+        if (!stopping.load(std::memory_order_relaxed))
+            reportLaneState(laneIndex, Link::State::RelayDisconnected);
     }
 
     void laneMain(int laneIndex, QString workerHost, quint16 workerPort,
@@ -733,8 +886,8 @@ struct Link::Impl {
         ::pthread_sigmask(SIG_BLOCK, &blockedSignals, nullptr);
 #endif
 
+        reportLaneState(laneIndex, Link::State::Connecting);
         int retryMs = 250;
-        bool reportedFailure = false;
         while (!stopping.load(std::memory_order_relaxed)) {
             bool didConnect = false;
             runLane(laneIndex, workerHost, workerPort, workerToken, workerPsk,
@@ -743,13 +896,6 @@ struct Link::Impl {
                 break;
             if (didConnect) {
                 retryMs = 250;
-                reportedFailure = false;
-            }
-            if (!reportedFailure) {
-                postError(QStringLiteral("Relay %1 stream disconnected or TLS PSK authentication failed")
-                              .arg(laneIndex == 1 ? QStringLiteral("video")
-                                                  : QStringLiteral("audio")));
-                reportedFailure = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(retryMs));
             retryMs = std::min(retryMs * 2, 5000);

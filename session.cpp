@@ -11,13 +11,66 @@ float boundedVolume(float value)
         return 0.0f;
     return qBound(0.0f, value, 1.0f);
 }
+
+QString statusForLane(Link::State state, bool relay)
+{
+    switch (state) {
+    case Link::State::Connecting:
+        return relay ? QStringLiteral("连接中转") : QStringLiteral("等待中转");
+    case Link::State::RelayUnavailable:
+        return relay ? QStringLiteral("中转不可达 · 正在重连")
+                     : QStringLiteral("未连接");
+    case Link::State::AwaitingAdmission:
+        return relay ? QStringLiteral("中转连接中 · 等待确认")
+                     : QStringLiteral("等待中转");
+    case Link::State::WaitingPeer:
+        return relay ? QStringLiteral("中转已连接")
+                     : QStringLiteral("等待对方");
+    case Link::State::TlsHandshake:
+        return relay ? QStringLiteral("中转已响应")
+                     : QStringLiteral("TLS握手中");
+    case Link::State::Connected:
+        return relay ? QStringLiteral("中转已连接")
+                     : QStringLiteral("已连接");
+    case Link::State::Denied:
+        return relay ? QStringLiteral("中转已响应 · 令牌被拒绝")
+                     : QStringLiteral("未连接");
+    case Link::State::Busy:
+        return relay ? QStringLiteral("中转已响应")
+                     : QStringLiteral("本端已占用 · 正在重连");
+    case Link::State::NoAcknowledgement:
+        return relay ? QStringLiteral("中转无确认 · 正在重连")
+                     : QStringLiteral("未连接");
+    case Link::State::Unsupported:
+        return relay ? QStringLiteral("中转不支持状态确认 · 正在重连")
+                     : QStringLiteral("未连接");
+    case Link::State::RelayDisconnected:
+        return relay ? QStringLiteral("中转断开 · 正在重连")
+                     : QStringLiteral("对方连接中断 · 正在重连");
+    case Link::State::TlsFailed:
+        return relay ? QStringLiteral("中转已响应 · 正在重连")
+                     : QStringLiteral("TLS握手失败 · 正在重连");
+    }
+    return QStringLiteral("未知状态");
+}
+
+QString combinedStatus(Link::State audio, Link::State video, bool relay)
+{
+    const QString audioStatus = statusForLane(audio, relay);
+    const QString videoStatus = statusForLane(video, relay);
+    if (audioStatus == videoStatus)
+        return audioStatus;
+    return QStringLiteral("音频：%1 · 视频：%2").arg(audioStatus, videoStatus);
+}
 }
 
 Session::Session(QString host, quint16 port, QString token, QString key, bool sideB,
                  QObject *parent)
-    : QObject(parent), link_(this), video_(this), audio_(this)
+    : QObject(parent), link_(this), video_(this), audio_(this),
+      identity_(sideB ? QStringLiteral("B端") : QStringLiteral("A端"))
 {
     connect(&link_, &Link::online, this, &Session::setOnline);
+    connect(&link_, &Link::laneState, this, &Session::setLaneState);
     connect(&link_, &Link::error, this, &Session::setError);
     connect(&link_, &Link::received, this, [this](Track track, QByteArray packet) {
         switch (track) {
@@ -86,6 +139,49 @@ Session::Session(QString host, quint16 port, QString token, QString key, bool si
 }
 
 bool Session::online() const { return online_; }
+QString Session::identity() const { return identity_; }
+QString Session::relayStatus() const
+{
+    return combinedStatus(laneStates_[0], laneStates_[1], true);
+}
+QString Session::peerStatus() const
+{
+    return combinedStatus(laneStates_[0], laneStates_[1], false);
+}
+QString Session::connectionSummary() const
+{
+    if (online_)
+        return identity_ + QStringLiteral(" · 已连接");
+    const auto has = [this](Link::State state) {
+        return laneStates_[0] == state || laneStates_[1] == state;
+    };
+    const bool peerReached = has(Link::State::TlsHandshake)
+        || has(Link::State::Connected);
+    const bool waitingPeer = has(Link::State::WaitingPeer);
+    const bool failed = has(Link::State::Denied) || has(Link::State::Busy)
+        || has(Link::State::NoAcknowledgement) || has(Link::State::Unsupported)
+        || has(Link::State::RelayUnavailable) || has(Link::State::RelayDisconnected)
+        || has(Link::State::TlsFailed);
+    if (failed && (peerReached || waitingPeer))
+        return identity_ + QStringLiteral(" · 部分连接");
+    if (has(Link::State::Denied))
+        return identity_ + QStringLiteral(" · 令牌被拒绝");
+    if (has(Link::State::Busy))
+        return identity_ + QStringLiteral(" · 本端已占用");
+    if (has(Link::State::Unsupported))
+        return identity_ + QStringLiteral(" · 中转版本较旧");
+    if (has(Link::State::NoAcknowledgement))
+        return identity_ + QStringLiteral(" · 中转无确认");
+    if (has(Link::State::TlsFailed))
+        return identity_ + QStringLiteral(" · TLS失败，正在重连");
+    if (has(Link::State::RelayUnavailable) || has(Link::State::RelayDisconnected))
+        return identity_ + QStringLiteral(" · 中转正在重连");
+    if (peerReached)
+        return identity_ + QStringLiteral(" · 对方已到");
+    if (waitingPeer)
+        return identity_ + QStringLiteral(" · 等待对方");
+    return identity_ + QStringLiteral(" · 连接中转");
+}
 bool Session::mic() const { return mic_; }
 bool Session::sharing() const { return sharing_; }
 bool Session::systemAudio() const { return systemAudio_; }
@@ -164,6 +260,7 @@ void Session::setOnline(bool online)
         return;
     online_ = online;
     emit onlineChanged();
+    emit connectionStatusChanged();
 
     if (!online) {
         if (sharing_)
@@ -182,6 +279,16 @@ void Session::setOnline(bool online)
             emit frameChanged();
         }
     }
+}
+
+void Session::setLaneState(int lane, Link::State state)
+{
+    if (lane < 0 || lane >= 2)
+        return;
+    if (laneStates_[lane] == state)
+        return;
+    laneStates_[lane] = state;
+    emit connectionStatusChanged();
 }
 
 void Session::setMicState(bool enabled)

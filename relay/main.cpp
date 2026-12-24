@@ -18,16 +18,19 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 namespace {
 
 constexpr std::size_t kPrefaceSize = 71;
-constexpr char kMagic[] = "BBL1";
+constexpr char kMagicV1[] = "BBL1";
+constexpr char kMagicV2[] = "BBL2";
 constexpr std::size_t kBufferSize = 64U * 1024U;
 constexpr int kAdmissionTimeoutMs = 3000;
 constexpr int kPendingTimeoutMs = 30000;
+constexpr int kReplyTimeoutMs = 1000;
 
 volatile std::sig_atomic_t g_stopping = 0;
 
@@ -86,32 +89,45 @@ bool readPreface(int fd, std::array<unsigned char, kPrefaceSize> &preface)
                 continue;
             return false;
         }
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+        if (pfd.revents & (POLLERR | POLLNVAL))
             return false;
-        if (!(pfd.revents & POLLIN))
+        if (!(pfd.revents & POLLIN)) {
+            if (pfd.revents & POLLHUP)
+                return false;
             continue;
+        }
         const ssize_t count = ::recv(fd, preface.data() + received, preface.size() - received, 0);
         if (count > 0) {
             received += static_cast<std::size_t>(count);
             continue;
         }
-        if (count < 0 && errno == EINTR)
+        if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
             continue;
         return false;
     }
     return received == preface.size();
 }
 
-bool validateAdmission(const std::array<unsigned char, kPrefaceSize> &preface,
-                       const std::string &expectedToken, int &lane, int &side)
+enum class AdmissionResult { Accepted, Malformed, Denied };
+
+AdmissionResult validateAdmission(const std::array<unsigned char, kPrefaceSize> &preface,
+                                  const std::string &expectedToken, int &lane, int &side,
+                                  bool &version2)
 {
-    if (std::memcmp(preface.data(), kMagic, 4) != 0
-        || preface[4] != 1 || preface[5] > 1 || preface[6] > 1)
-        return false;
+    if (std::memcmp(preface.data(), kMagicV1, 4) == 0)
+        version2 = false;
+    else if (std::memcmp(preface.data(), kMagicV2, 4) == 0)
+        version2 = true;
+    else
+        return AdmissionResult::Malformed;
+    if (preface[4] != 1 || preface[5] > 1 || preface[6] > 1)
+        return AdmissionResult::Malformed;
+    lane = preface[5];
+    side = preface[6];
     const auto *token = reinterpret_cast<const char *>(preface.data() + 7);
     const std::string_view presented(token, 64);
     if (!validHex(presented))
-        return false;
+        return AdmissionResult::Denied;
     unsigned int difference = 0;
     for (std::size_t index = 0; index < presented.size(); ++index) {
         char value = presented[index];
@@ -121,10 +137,86 @@ bool validateAdmission(const std::array<unsigned char, kPrefaceSize> &preface,
             static_cast<unsigned char>(value) ^ static_cast<unsigned char>(expectedToken[index]));
     }
     if (difference != 0)
+        return AdmissionResult::Denied;
+    return AdmissionResult::Accepted;
+}
+
+bool sendReply(int fd, char reply)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(kReplyTimeoutMs);
+    while (!g_stopping) {
+        const ssize_t count = ::send(fd, &reply, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (count == 1)
+            return true;
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+            return false;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            return false;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - now).count();
+        pollfd pfd{fd, POLLOUT, 0};
+        const int result = ::poll(&pfd, 1,
+                                  static_cast<int>(std::max<std::int64_t>(1, remaining)));
+        if (result <= 0) {
+            if (result < 0 && errno == EINTR)
+                continue;
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+            return false;
+    }
+    return false;
+}
+
+void enableKeepalive(int fd)
+{
+    int enabled = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled));
+#ifdef TCP_KEEPIDLE
+    int idleSeconds = 15;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idleSeconds, sizeof(idleSeconds));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intervalSeconds = 5;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intervalSeconds, sizeof(intervalSeconds));
+#endif
+#ifdef TCP_KEEPCNT
+    int probeCount = 3;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probeCount, sizeof(probeCount));
+#endif
+}
+
+bool pendingDisconnected(int fd)
+{
+    short events = POLLIN;
+#ifdef POLLRDHUP
+    events = static_cast<short>(events | POLLRDHUP);
+#endif
+    pollfd pfd{fd, events, 0};
+    const int result = ::poll(&pfd, 1, 0);
+    if (result < 0)
+        return errno != EINTR;
+    if (result == 0)
         return false;
-    lane = preface[5];
-    side = preface[6];
-    return true;
+    short closedEvents = POLLERR | POLLHUP | POLLNVAL;
+#ifdef POLLRDHUP
+    closedEvents = static_cast<short>(closedEvents | POLLRDHUP);
+#endif
+    if (pfd.revents & closedEvents)
+        return true;
+    if (!(pfd.revents & POLLIN))
+        return false;
+
+    unsigned char byte = 0;
+    const ssize_t count = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (count == 0)
+        return true;
+    return count < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK;
 }
 
 struct ByteQueue {
@@ -164,10 +256,10 @@ bool makeNonblocking(int fd)
     return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-void forwardPair(int first, int second, int lane, std::array<bool, 2> &busy,
-                 std::mutex &stateMutex)
+void forwardPair(int first, int second, int lane, bool firstV2, bool secondV2,
+                 std::array<bool, 2> &busy, std::mutex &stateMutex)
 {
-    if (!makeNonblocking(first) || !makeNonblocking(second)) {
+    if ((firstV2 && !sendReply(first, 'P')) || (secondV2 && !sendReply(second, 'P'))) {
         closeSocket(first);
         closeSocket(second);
         std::lock_guard<std::mutex> lock(stateMutex);
@@ -323,6 +415,7 @@ int main(int argc, char **argv)
 
     struct Pending {
         int fd = -1;
+        bool version2 = false;
         std::chrono::steady_clock::time_point since{};
     };
     std::array<std::array<Pending, 2>, 2> pending{};
@@ -343,7 +436,9 @@ int main(int argc, char **argv)
             for (int side = 0; side < 2; ++side) {
                 Pending &entry = pending[lane][side];
                 if (entry.fd >= 0
-                    && now - entry.since > std::chrono::milliseconds(kPendingTimeoutMs))
+                    && ((!entry.version2
+                         && now - entry.since > std::chrono::milliseconds(kPendingTimeoutMs))
+                        || pendingDisconnected(entry.fd)))
                     closeSocket(entry.fd);
             }
         }
@@ -353,8 +448,8 @@ int main(int argc, char **argv)
         while (!g_stopping) {
             sockaddr_in peer{};
             socklen_t peerLength = sizeof(peer);
-            const int accepted = ::accept(listener, reinterpret_cast<sockaddr *>(&peer),
-                                          &peerLength);
+            int accepted = ::accept(listener, reinterpret_cast<sockaddr *>(&peer),
+                                    &peerLength);
             if (accepted < 0) {
                 if (errno == EINTR)
                     continue;
@@ -362,47 +457,75 @@ int main(int argc, char **argv)
                     break;
                 break;
             }
-            timeval timeout{3, 0};
-            ::setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            if (!makeNonblocking(accepted)) {
+                ::close(accepted);
+                continue;
+            }
+            enableKeepalive(accepted);
             std::array<unsigned char, kPrefaceSize> preface{};
             int lane = 0;
             int side = 0;
-            const bool admitted = readPreface(accepted, preface)
-                && validateAdmission(preface, token, lane, side);
-            timeval noTimeout{};
-            ::setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, sizeof(noTimeout));
-            if (!admitted) {
-                ::shutdown(accepted, SHUT_RDWR);
-                ::close(accepted);
+            bool version2 = false;
+            const AdmissionResult admission = readPreface(accepted, preface)
+                ? validateAdmission(preface, token, lane, side, version2)
+                : AdmissionResult::Malformed;
+            if (admission != AdmissionResult::Accepted) {
+                if (version2 && admission == AdmissionResult::Denied)
+                    sendReply(accepted, 'D');
+                closeSocket(accepted);
                 continue;
             }
 
             int first = -1;
             int second = -1;
+            bool firstV2 = false;
+            bool secondV2 = false;
             bool pairReady = false;
+            bool unavailable = false;
             {
                 std::lock_guard<std::mutex> lock(stateMutex);
                 Pending &slot = pending[lane][side];
                 if (busy[lane] || slot.fd >= 0) {
-                    ::shutdown(accepted, SHUT_RDWR);
-                    ::close(accepted);
-                    continue;
+                    unavailable = true;
+                } else {
+                    slot.fd = accepted;
+                    slot.version2 = version2;
+                    slot.since = std::chrono::steady_clock::now();
+                    if (pending[lane][0].fd >= 0 && pending[lane][1].fd >= 0) {
+                        first = pending[lane][0].fd;
+                        second = pending[lane][1].fd;
+                        firstV2 = pending[lane][0].version2;
+                        secondV2 = pending[lane][1].version2;
+                        pending[lane][0].fd = -1;
+                        pending[lane][1].fd = -1;
+                        busy[lane] = true;
+                        pairReady = true;
+                    }
                 }
-                slot.fd = accepted;
-                slot.since = std::chrono::steady_clock::now();
-                if (pending[lane][0].fd >= 0 && pending[lane][1].fd >= 0) {
-                    first = pending[lane][0].fd;
-                    second = pending[lane][1].fd;
-                    pending[lane][0].fd = -1;
-                    pending[lane][1].fd = -1;
-                    busy[lane] = true;
-                    pairReady = true;
+            }
+            if (unavailable) {
+                if (version2)
+                    sendReply(accepted, 'B');
+                closeSocket(accepted);
+                continue;
+            }
+            if (version2 && !sendReply(accepted, 'W')) {
+                if (pairReady) {
+                    closeSocket(first);
+                    closeSocket(second);
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    busy[lane] = false;
+                } else {
+                    Pending &slot = pending[lane][side];
+                    if (slot.fd == accepted)
+                        closeSocket(slot.fd);
                 }
+                continue;
             }
             if (pairReady) {
                 if (workers[lane].joinable())
                     workers[lane].join();
-                workers[lane] = std::thread(forwardPair, first, second, lane,
+                workers[lane] = std::thread(forwardPair, first, second, lane, firstV2, secondV2,
                                              std::ref(busy), std::ref(stateMutex));
             }
         }

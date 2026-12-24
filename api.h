@@ -10,6 +10,22 @@ enum class Track : quint8 { Control, Video, Voice, System };
 class Link final : public QObject {
     Q_OBJECT
 public:
+    enum class State : quint8 {
+        Connecting,
+        RelayUnavailable,
+        AwaitingAdmission,
+        WaitingPeer,
+        TlsHandshake,
+        Connected,
+        Denied,
+        Busy,
+        NoAcknowledgement,
+        Unsupported,
+        RelayDisconnected,
+        TlsFailed
+    };
+    Q_ENUM(State)
+
     explicit Link(QObject *parent = nullptr);
     ~Link() override;
 
@@ -19,6 +35,7 @@ public:
 signals:
     void error(QString message);
     void online(bool online);
+    void laneState(int lane, State state);
     void received(Track track, QByteArray packet);
 
 private:
