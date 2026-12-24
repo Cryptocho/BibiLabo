@@ -306,6 +306,10 @@ int main(int argc, char *argv[])
         });
     }
     engine.rootContext()->setContextProperty(QStringLiteral("session"), &session);
+#ifdef Q_OS_WIN
+    engine.addImportPath(
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("qml")));
+#endif
     launchUi(engine);
     if (engine.rootObjects().isEmpty()) {
         if (smokeTest) {
