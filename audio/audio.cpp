@@ -1,5 +1,9 @@
 #include "api.h"
+#ifdef Q_OS_WIN
+#include <QCoreApplication>
+#else
 #include "monitor.h"
+#endif
 
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
@@ -11,15 +15,28 @@
 
 namespace {
 constexpr auto microphone =
+#ifdef Q_OS_WIN
+    "wasapi2src buffer-time=80000 latency-time=10000 ! "
+#else
     "pulsesrc client-name=BibiLabo buffer-time=80000 latency-time=10000 ! "
+#endif
     "audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=1 ! "
     "opusenc name=encoder audio-type=voice bitrate=96000 frame-size=20 complexity=10 ! "
     "appsink name=out sync=false max-buffers=10 drop=true";
-constexpr auto desktop =
-    "audiomixer name=mix force-live=true ignore-inactive-pads=true latency=60000000 ! "
-    "audio/x-raw,format=S16LE,rate=48000,channels=2 ! "
-    "opusenc bitrate=192000 frame-size=20 complexity=10 ! "
-    "appsink name=out sync=false max-buffers=10 drop=true";
+
+QByteArray desktop()
+{
+#ifdef Q_OS_WIN
+    // Require process exclusion: plain device loopback would send the peer's audio back.
+    return QByteArray("wasapi2src loopback=true loopback-mode=exclude-process-tree loopback-target-pid=")
+        + QByteArray::number(QCoreApplication::applicationPid()) + " ! audioconvert ! audioresample ! "
+#else
+    return "audiomixer name=mix force-live=true ignore-inactive-pads=true latency=60000000 ! "
+#endif
+        "audio/x-raw,format=S16LE,rate=48000,channels=2 ! "
+        "opusenc bitrate=192000 frame-size=20 complexity=10 ! "
+        "appsink name=out sync=false max-buffers=10 drop=true";
+}
 
 GstPadProbeReturn measure(GstPad *, GstPadProbeInfo *info, gpointer data)
 {
@@ -38,7 +55,9 @@ GstPadProbeReturn measure(GstPad *, GstPadProbeInfo *info, gpointer data)
 struct Pipeline {
     GstElement *pipeline = nullptr;
     GstElement *endpoint = nullptr;
+#ifndef Q_OS_WIN
     std::unique_ptr<Monitor> monitor;
+#endif
     QElapsedTimer lastPacket;
     double gain = 1;
 
@@ -48,7 +67,9 @@ struct Pipeline {
     {
         if (pipeline) {
             gst_element_set_state(pipeline, GST_STATE_NULL);
+#ifndef Q_OS_WIN
             monitor.reset();
+#endif
             gst_clear_object(&endpoint);
             gst_clear_object(&pipeline);
         }
@@ -70,6 +91,10 @@ struct Pipeline {
         pipeline = gst_parse_launch_full(description, nullptr, GST_PARSE_FLAG_FATAL_ERRORS, &error);
         if (error) {
             QString text = QString::fromUtf8(error->message);
+#ifdef Q_OS_WIN
+            if (!playback && !peak && g_error_matches(error, GST_PARSE_ERROR, GST_PARSE_ERROR_NO_SUCH_PROPERTY))
+                text = QStringLiteral("排除本程序的回放需要 Windows 内部版本 20348 或更高及 GStreamer 1.22 或更高");
+#endif
             g_error_free(error);
             stop();
             return text;
@@ -83,9 +108,12 @@ struct Pipeline {
             gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, measure, peak, nullptr);
             gst_object_unref(pad);
             gst_object_unref(encoder);
-        } else {
+        }
+#ifndef Q_OS_WIN
+        else {
             monitor = std::make_unique<Monitor>(pipeline);
         }
+#endif
         if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
             auto message = poll();
             stop();
@@ -96,8 +124,10 @@ struct Pipeline {
 
     QString poll()
     {
+#ifndef Q_OS_WIN
         if (monitor && !monitor->poll())
             return QStringLiteral("无法监视 PipeWire 播放流，请检查 pipewire-pulse");
+#endif
         auto *bus = gst_element_get_bus(pipeline);
         auto *message = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR);
         gst_object_unref(bus);
@@ -152,7 +182,7 @@ struct Audio::Impl {
                 emit owner->level(0);
             }
         } else if (!pipe.pipeline) {
-            auto error = pipe.start(voice ? microphone : desktop, false, voice ? &peak : nullptr);
+            auto error = voice ? pipe.start(microphone, false, &peak) : pipe.start(desktop().constData(), false);
             if (!error.isEmpty())
                 failed(track, error);
             else
@@ -214,7 +244,11 @@ void Audio::receive(Track track, QByteArray data)
         auto description = QByteArray("appsrc name=in is-live=true format=time do-timestamp=true "
             "max-buffers=10 leaky-type=downstream caps=audio/x-opus,rate=48000,channel-mapping-family=0,channels=")
             + (voice ? "1" : "2") + " ! opusdec ! audioconvert ! volume name=gain ! "
+#ifdef Q_OS_WIN
+            "audioresample ! wasapi2sink "
+#else
             "pulsesink client-name=BibiLabo stream-properties=\"props,application.id=org.bibilabo.playback\" "
+#endif
             "sync=false buffer-time=120000 latency-time=10000";
         if (auto error = player.start(description.constData(), true); !error.isEmpty()) {
             emit this->error(QStringLiteral("音频播放：") + error);

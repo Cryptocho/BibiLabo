@@ -5,3 +5,7 @@ target_sources(bibilabo PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/net/link.cpp"
 )
 target_link_libraries(bibilabo PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+
+if(WIN32)
+    target_link_libraries(bibilabo PRIVATE ws2_32)
+endif()

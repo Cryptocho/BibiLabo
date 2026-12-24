@@ -1,4 +1,7 @@
 /build/
+/dist/
+/A.env
+/B.env
 /cmake-build-*/
 /.cache/
 *.user

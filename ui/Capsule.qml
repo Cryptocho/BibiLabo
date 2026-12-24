@@ -7,6 +7,7 @@ Window {
     width: Math.min(352, Screen.width - 12)
     height: 64 + controls.implicitHeight
     flags: Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
+           | (Qt.platform.os === "windows" ? Qt.WindowStaysOnTopHint : 0)
     color: "transparent"
 
     readonly property color mint: "#84efcb"

@@ -1,5 +1,6 @@
 #include "api.h"
 
+#ifndef Q_OS_WIN
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -8,11 +9,12 @@
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
 #include <QDBusUnixFileDescriptor>
-#include <QMetaObject>
 #include <QPointer>
 #include <QStringList>
 #include <QUuid>
 #include <QVariantMap>
+#endif
+#include <QMetaObject>
 
 #include <gst/app/gstappsrc.h>
 #include <gst/app/gstappsink.h>
@@ -23,19 +25,24 @@
 #include <functional>
 #include <utility>
 
+#ifndef Q_OS_WIN
 #include <unistd.h>
+#endif
 
 namespace {
+#ifndef Q_OS_WIN
 constexpr auto kPortalService = "org.freedesktop.portal.Desktop";
 constexpr auto kPortalPath = "/org/freedesktop/portal/desktop";
 constexpr auto kScreenCastInterface = "org.freedesktop.portal.ScreenCast";
 constexpr auto kRequestInterface = "org.freedesktop.portal.Request";
 constexpr auto kSessionInterface = "org.freedesktop.portal.Session";
+#endif
 constexpr quint64 kMaxEncodedPacket = 16 * 1024 * 1024;
 constexpr quint64 kMaxQueuedEncodedBytes = 32 * 1024 * 1024;
 constexpr quint64 kMaxQueuedEncodedBuffers = 4;
 }
 
+#ifndef Q_OS_WIN
 class PortalRequest final : public QObject {
     Q_OBJECT
 public:
@@ -104,6 +111,7 @@ private:
     bool m_finished = false;
     bool m_cancelled = false;
 };
+#endif
 
 struct Video::Impl {
     struct PipelineContext {
@@ -112,16 +120,24 @@ struct Video::Impl {
         bool decoder = false;
     };
 
-    explicit Impl(Video *video) : owner(video), bus(QDBusConnection::sessionBus()) {}
+    explicit Impl(Video *video) : owner(video)
+#ifndef Q_OS_WIN
+        , bus(QDBusConnection::sessionBus())
+#endif
+    {}
 
     Video *owner;
+#ifndef Q_OS_WIN
     QDBusConnection bus;
+#endif
     bool wanted = false;
     bool captureActive = false;
     bool sendingNotified = false;
+#ifndef Q_OS_WIN
     QString sessionPath;
     QPointer<PortalRequest> activeRequest;
     QDBusUnixFileDescriptor remoteFd;
+#endif
     std::atomic<quint64> captureEpoch{0};
     std::atomic<quint64> decoderEpoch{0};
     std::atomic_bool packetQueued{false};
@@ -138,6 +154,7 @@ struct Video::Impl {
         return wanted && captureEpoch.load(std::memory_order_acquire) == epoch;
     }
 
+#ifndef Q_OS_WIN
     static QVariant unwrapped(QVariant value)
     {
         while (value.metaType().id() == qMetaTypeId<QDBusVariant>())
@@ -300,9 +317,13 @@ struct Video::Impl {
             }
         });
     }
+#endif
 
     void beginCapture()
     {
+#ifdef Q_OS_WIN
+        startEncoder(captureEpoch.load(std::memory_order_acquire), 0);
+#else
         if (!bus.isConnected()) {
             failCapture(captureEpoch.load(),
                         QStringLiteral("The desktop session D-Bus is unavailable; screen sharing cannot start."),
@@ -328,8 +349,10 @@ struct Video::Impl {
             }
             selectSources(epoch);
         });
+#endif
     }
 
+#ifndef Q_OS_WIN
     void selectSources(quint64 epoch)
     {
         QVariantMap options;
@@ -389,6 +412,7 @@ struct Video::Impl {
             startEncoder(epoch, node);
         });
     }
+#endif
 
     static GstFlowReturn encodedSample(GstAppSink *sink, gpointer data)
     {
@@ -529,7 +553,7 @@ struct Video::Impl {
             context->impl->postError(context->decoder, context->epoch,
                                      context->decoder
                                          ? QStringLiteral("The H.264 playback stream ended.")
-                                         : QStringLiteral("The PipeWire screen-capture stream ended."));
+                                         : QStringLiteral("The screen-capture stream ended."));
             return GST_BUS_PASS;
         }
         GError *error = nullptr;
@@ -582,24 +606,33 @@ struct Video::Impl {
 
     void startEncoder(quint64 epoch, quint32 node)
     {
+        QString source;
+#ifndef Q_OS_WIN
         const int pipewireFd = ::dup(remoteFd.fileDescriptor());
         if (pipewireFd < 0) {
             failCapture(epoch, QStringLiteral("Could not duplicate the PipeWire screencast descriptor."), true);
             return;
         }
 
-        const QString description = QStringLiteral(
-            "pipewiresrc fd=%1 path=%2 do-timestamp=true max-buffers=3 on-disconnect=error ! "
-            "queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
+        source = QStringLiteral(
+            "pipewiresrc fd=%1 path=%2 do-timestamp=true max-buffers=3 on-disconnect=error")
+            .arg(pipewireFd)
+            .arg(node);
+#else
+        Q_UNUSED(node);
+        source = QStringLiteral(
+            "d3d11screencapturesrc monitor-index=-1 show-cursor=true ! "
+            "video/x-raw,format=BGRA");
+#endif
+        const QString description = source + QStringLiteral(
+            " ! queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
             "videorate drop-only=true max-rate=30 ! videoconvert n-threads=2 ! "
             "video/x-raw,format=Y444 ! "
             "x264enc tune=zerolatency speed-preset=veryfast pass=qual quantizer=16 "
             "key-int-max=60 bframes=0 byte-stream=true ! "
             "h264parse config-interval=-1 ! "
             "video/x-h264,stream-format=byte-stream,alignment=au,profile=high-4:4:4 ! "
-            "appsink name=encoded sync=false max-buffers=1 drop=true")
-            .arg(pipewireFd)
-            .arg(node);
+            "appsink name=encoded sync=false max-buffers=1 drop=true");
         GError *error = nullptr;
         GstElement *pipeline = gst_parse_launch(description.toUtf8().constData(), &error);
         if (!pipeline || error) {
@@ -609,7 +642,9 @@ struct Video::Impl {
                 g_error_free(error);
             if (pipeline)
                 gst_object_unref(pipeline);
+#ifndef Q_OS_WIN
             ::close(pipewireFd);
+#endif
             failCapture(epoch, QStringLiteral("Could not build the screen-capture pipeline: %1").arg(reason), true);
             return;
         }
@@ -619,7 +654,9 @@ struct Video::Impl {
             if (sinkElement)
                 gst_object_unref(sinkElement);
             gst_object_unref(pipeline);
+#ifndef Q_OS_WIN
             ::close(pipewireFd);
+#endif
             failCapture(epoch, QStringLiteral("The screen-capture pipeline has no H.264 output sink."), true);
             return;
         }
@@ -651,7 +688,9 @@ struct Video::Impl {
         captureContext = nullptr;
         captureActive = false;
         sendingNotified = false;
+#ifndef Q_OS_WIN
         remoteFd = QDBusUnixFileDescriptor();
+#endif
     }
 
     void stopDecoderPipeline()
@@ -678,13 +717,17 @@ struct Video::Impl {
         const bool notifyStopped = wanted || sendingNotified;
         wanted = false;
         captureEpoch.fetch_add(1, std::memory_order_acq_rel);
+#ifndef Q_OS_WIN
         if (activeRequest) {
             activeRequest->cancel();
             activeRequest = nullptr;
         }
+#endif
         stopCapturePipeline();
+#ifndef Q_OS_WIN
         closeSession(sessionPath);
         sessionPath.clear();
+#endif
         if (notifyStopped)
             emit owner->sending(false);
         if (reportError && !message.isEmpty())
@@ -696,13 +739,17 @@ struct Video::Impl {
         const bool notifyStopped = wanted || sendingNotified;
         wanted = false;
         captureEpoch.fetch_add(1, std::memory_order_acq_rel);
+#ifndef Q_OS_WIN
         if (activeRequest) {
             activeRequest->cancel();
             activeRequest = nullptr;
         }
+#endif
         stopCapturePipeline();
+#ifndef Q_OS_WIN
         closeSession(sessionPath);
         sessionPath.clear();
+#endif
         if (notifyStopped)
             emit owner->sending(false);
     }

@@ -13,7 +13,10 @@ Window {
     title: "对方屏幕 · BibiLabo"
     transientParent: null
     color: "black"
-    flags: floating ? Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus : Qt.Window
+    flags: floating
+           ? Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
+             | (Qt.platform.os === "windows" ? Qt.WindowStaysOnTopHint : 0)
+           : Qt.Window
     width: Math.min(floating ? 448 : 1280, Screen.width - 32, (Screen.height - 96) * 16 / 9)
     height: width * 9 / 16
     minimumWidth: 280

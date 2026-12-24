@@ -8,7 +8,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BIBILABO_SERVER_ONLY "Build the relay server without the desktop client" OFF)
 
-add_subdirectory(relay)
+if(NOT WIN32)
+    add_subdirectory(relay)
+elseif(BIBILABO_SERVER_ONLY)
+    message(FATAL_ERROR "BIBILABO_SERVER_ONLY is supported on Linux only")
+endif()
 
 if(BIBILABO_SERVER_ONLY)
     return()
@@ -16,7 +20,11 @@ endif()
 
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick Qml DBus Network)
+set(BIBILABO_QT_COMPONENTS Core Gui Quick Qml Network)
+if(NOT WIN32)
+    list(APPEND BIBILABO_QT_COMPONENTS DBus)
+endif()
+find_package(Qt6 REQUIRED COMPONENTS ${BIBILABO_QT_COMPONENTS})
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GST REQUIRED IMPORTED_TARGET
     gstreamer-1.0
@@ -39,7 +47,6 @@ target_link_libraries(bibilabo PRIVATE
     Qt6::Gui
     Qt6::Quick
     Qt6::Qml
-    Qt6::DBus
     Qt6::Network
     PkgConfig::GST
 )

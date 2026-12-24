@@ -1,3 +1,17 @@
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
 #include "../api.h"
 
 #include <QMetaObject>
@@ -11,21 +25,39 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <thread>
+
+#ifndef _WIN32
+#include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
-#include <thread>
 #include <unistd.h>
-#include <fcntl.h>
+#endif
 
 namespace {
+
+#ifdef _WIN32
+using Socket = SOCKET;
+using PollFd = WSAPOLLFD;
+constexpr Socket kInvalidSocket = INVALID_SOCKET;
+constexpr short kPollRead = POLLRDNORM;
+constexpr short kPollWrite = POLLWRNORM;
+#else
+using Socket = int;
+using PollFd = pollfd;
+constexpr Socket kInvalidSocket = -1;
+constexpr short kPollRead = POLLIN;
+constexpr short kPollWrite = POLLOUT;
+#endif
 
 constexpr std::size_t kPrefaceSize = 71;
 constexpr std::size_t kAudioMaxFrame = 1U * 1024U * 1024U;
@@ -37,6 +69,94 @@ constexpr std::size_t kVideoReceiveLimit = 24U * 1024U * 1024U;
 constexpr std::size_t kAudioQueueFrameLimit = 1024;
 constexpr std::size_t kVideoQueueFrameLimit = 512;
 constexpr char kAdmissionMagic[] = "BBL1";
+
+int lastSocketError()
+{
+#ifdef _WIN32
+    return ::WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+bool isInterrupted(int error)
+{
+#ifdef _WIN32
+    return error == WSAEINTR;
+#else
+    return error == EINTR;
+#endif
+}
+
+bool wouldBlock(int error)
+{
+#ifdef _WIN32
+    return error == WSAEWOULDBLOCK;
+#else
+    return error == EAGAIN || error == EWOULDBLOCK;
+#endif
+}
+
+void closeSocket(Socket socket)
+{
+#ifdef _WIN32
+    ::closesocket(socket);
+#else
+    ::close(socket);
+#endif
+}
+
+bool setNonBlocking(Socket socket)
+{
+#ifdef _WIN32
+    u_long enabled = 1;
+    return ::ioctlsocket(socket, FIONBIO, &enabled) == 0;
+#else
+    const int oldFlags = ::fcntl(socket, F_GETFL, 0);
+    return oldFlags >= 0 && ::fcntl(socket, F_SETFL, oldFlags | O_NONBLOCK) == 0;
+#endif
+}
+
+int pollSockets(PollFd *fds, unsigned long count, int timeoutMs)
+{
+#ifdef _WIN32
+    return ::WSAPoll(fds, count, timeoutMs);
+#else
+    return ::poll(fds, count, timeoutMs);
+#endif
+}
+
+int socketConnect(Socket socket, const sockaddr *address, std::size_t addressLength)
+{
+#ifdef _WIN32
+    return ::connect(socket, address, static_cast<int>(addressLength));
+#else
+    return ::connect(socket, address, static_cast<socklen_t>(addressLength));
+#endif
+}
+
+bool initializeSockets()
+{
+#ifdef _WIN32
+    struct Runtime {
+        bool ready = false;
+        Runtime()
+        {
+            WSADATA data{};
+            ready = ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+        }
+        ~Runtime()
+        {
+            if (ready)
+                ::WSACleanup();
+        }
+    };
+    static const Runtime runtime;
+    return runtime.ready;
+#else
+    return true;
+#endif
+}
 
 bool validHex(const QByteArray &text)
 {
@@ -74,9 +194,11 @@ bool validTrackByte(quint8 value)
     return value <= static_cast<quint8>(Track::System);
 }
 
-int waitForFd(int fd, short events, int timeoutMs, const std::atomic_bool &stopping)
+int waitForFd(Socket socket, short events, int timeoutMs, const std::atomic_bool &stopping)
 {
-    pollfd pfd{fd, events, 0};
+    PollFd pfd{};
+    pfd.fd = socket;
+    pfd.events = events;
     const auto deadline = std::chrono::steady_clock::now()
         + std::chrono::milliseconds(timeoutMs);
     while (!stopping.load(std::memory_order_relaxed)) {
@@ -85,18 +207,19 @@ int waitForFd(int fd, short events, int timeoutMs, const std::atomic_bool &stopp
             return 0;
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - now).count();
-        const int result = ::poll(&pfd, 1, static_cast<int>(std::max<std::int64_t>(1, remaining)));
+        const int result = pollSockets(&pfd, 1,
+                                       static_cast<int>(std::max<std::int64_t>(1, remaining)));
         if (result > 0)
             return pfd.revents;
         if (result == 0)
             return 0;
-        if (errno != EINTR)
+        if (!isInterrupted(lastSocketError()))
             return -1;
     }
     return -1;
 }
 
-int connectToRelay(const QString &host, quint16 port, const std::atomic_bool &stopping)
+Socket connectToRelay(const QString &host, quint16 port, const std::atomic_bool &stopping)
 {
     const QByteArray hostUtf8 = host.toUtf8();
     const QByteArray portUtf8 = QByteArray::number(port);
@@ -105,53 +228,77 @@ int connectToRelay(const QString &host, quint16 port, const std::atomic_bool &st
     hints.ai_family = AF_UNSPEC;
     addrinfo *addresses = nullptr;
     if (::getaddrinfo(hostUtf8.constData(), portUtf8.constData(), &hints, &addresses) != 0)
-        return -1;
+        return kInvalidSocket;
 
-    int connected = -1;
+    Socket connected = kInvalidSocket;
     for (addrinfo *address = addresses; address && !stopping.load(); address = address->ai_next) {
-        const int fd = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
-        if (fd < 0)
+        const Socket socket = ::socket(address->ai_family, address->ai_socktype,
+                                       address->ai_protocol);
+        if (socket == kInvalidSocket)
             continue;
-        const int oldFlags = ::fcntl(fd, F_GETFL, 0);
-        if (oldFlags < 0 || ::fcntl(fd, F_SETFL, oldFlags | O_NONBLOCK) < 0) {
-            ::close(fd);
+        if (!setNonBlocking(socket)) {
+            closeSocket(socket);
             continue;
         }
-        int result = ::connect(fd, address->ai_addr, address->ai_addrlen);
-        if (result < 0 && errno == EINPROGRESS) {
-            const int events = waitForFd(fd, POLLOUT, 3000, stopping);
+        int result = socketConnect(socket, address->ai_addr, address->ai_addrlen);
+#ifdef _WIN32
+        const int connectError = result == SOCKET_ERROR ? lastSocketError() : 0;
+        const bool connectInProgress = connectError == WSAEWOULDBLOCK
+            || connectError == WSAEINPROGRESS;
+#else
+        const bool connectInProgress = result < 0 && errno == EINPROGRESS;
+#endif
+        if (connectInProgress) {
+            const int events = waitForFd(socket, kPollWrite, 3000, stopping);
             int socketError = 0;
+#ifdef _WIN32
+            int errorSize = sizeof(socketError);
+            const int optionResult = ::getsockopt(socket, SOL_SOCKET, SO_ERROR,
+                                                  reinterpret_cast<char *>(&socketError),
+                                                  &errorSize);
+#else
             socklen_t errorSize = sizeof(socketError);
-            if (events <= 0 || ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorSize) < 0
-                || socketError != 0) {
-                ::close(fd);
+            const int optionResult = ::getsockopt(socket, SOL_SOCKET, SO_ERROR,
+                                                  &socketError, &errorSize);
+#endif
+            if (events <= 0 || optionResult < 0 || socketError != 0) {
+                closeSocket(socket);
                 continue;
             }
             result = 0;
         }
         if (result == 0) {
-            connected = fd;
+            connected = socket;
             break;
         }
-        ::close(fd);
+        closeSocket(socket);
     }
     ::freeaddrinfo(addresses);
     return connected;
 }
 
-bool sendAll(int fd, const char *data, std::size_t length, const std::atomic_bool &stopping)
+bool sendAll(Socket socket, const char *data, std::size_t length,
+             const std::atomic_bool &stopping)
 {
     std::size_t offset = 0;
     while (offset < length && !stopping.load(std::memory_order_relaxed)) {
-        const ssize_t sent = ::send(fd, data + offset, length - offset, MSG_NOSIGNAL);
+        const int chunkSize = static_cast<int>(std::min<std::size_t>(
+            length - offset, static_cast<std::size_t>(INT_MAX)));
+#ifdef _WIN32
+        const int sent = ::send(socket, data + offset, chunkSize, 0);
+#else
+        const ssize_t sent = ::send(socket, data + offset, static_cast<std::size_t>(chunkSize),
+                                    MSG_NOSIGNAL);
+#endif
         if (sent > 0) {
             offset += static_cast<std::size_t>(sent);
             continue;
         }
-        if (sent < 0 && errno == EINTR)
+        const int error = lastSocketError();
+        if (sent < 0 && isInterrupted(error))
             continue;
-        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (waitForFd(fd, POLLOUT, 2000, stopping) > 0)
+        if (sent < 0 && wouldBlock(error)) {
+            if (waitForFd(socket, kPollWrite, 2000, stopping) > 0)
                 continue;
         }
         return false;
@@ -200,7 +347,8 @@ SSL_CTX *makeClientContext()
     return context;
 }
 
-bool finishTlsHandshake(SSL *ssl, int fd, bool asServer, const std::atomic_bool &stopping)
+bool finishTlsHandshake(SSL *ssl, Socket socket, bool asServer,
+                        const std::atomic_bool &stopping)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
     while (!stopping.load(std::memory_order_relaxed)
@@ -211,13 +359,13 @@ bool finishTlsHandshake(SSL *ssl, int fd, bool asServer, const std::atomic_bool 
         const int error = SSL_get_error(ssl, result);
         short events = 0;
         if (error == SSL_ERROR_WANT_READ)
-            events = POLLIN;
+            events = kPollRead;
         else if (error == SSL_ERROR_WANT_WRITE)
-            events = POLLOUT;
+            events = kPollWrite;
         else {
             return false;
         }
-        const int ready = waitForFd(fd, events, 500, stopping);
+        const int ready = waitForFd(socket, events, 500, stopping);
         if (ready < 0 || (ready & (POLLERR | POLLHUP | POLLNVAL)))
             return false;
     }
@@ -423,35 +571,36 @@ struct Link::Impl {
                  const QByteArray &workerToken, const std::array<unsigned char, 32> &workerPsk,
                  bool workerSideB, bool &didConnect)
     {
-        int fd = connectToRelay(workerHost, workerPort, stopping);
-        if (fd < 0)
+        const Socket socket = connectToRelay(workerHost, workerPort, stopping);
+        if (socket == kInvalidSocket)
             return;
         const QByteArray preface = makeAdmissionPreface(workerToken, laneIndex, workerSideB);
-        if (!sendAll(fd, preface.constData(), static_cast<std::size_t>(preface.size()), stopping)) {
-            ::close(fd);
+        if (!sendAll(socket, preface.constData(), static_cast<std::size_t>(preface.size()),
+                     stopping)) {
+            closeSocket(socket);
             return;
         }
 
         SSL_CTX *context = makeClientContext();
         if (!context) {
-            ::close(fd);
+            closeSocket(socket);
             return;
         }
         SSL *ssl = SSL_new(context);
         if (!ssl) {
             SSL_CTX_free(context);
-            ::close(fd);
+            closeSocket(socket);
             return;
         }
         void *keyData = const_cast<std::array<unsigned char, 32> *>(&workerPsk);
         SSL_set_app_data(ssl, keyData);
-        SSL_set_fd(ssl, fd);
-        const int oldFlags = ::fcntl(fd, F_GETFL, 0);
-        if (oldFlags < 0 || ::fcntl(fd, F_SETFL, oldFlags | O_NONBLOCK) < 0
-            || !finishTlsHandshake(ssl, fd, workerSideB, stopping)) {
+        // OpenSSL's socket BIO interface accepts int even on Windows, where SOCKET
+        // is pointer-sized. This is the conversion required by SSL_set_fd/BIO_new_socket.
+        if (SSL_set_fd(ssl, static_cast<int>(socket)) != 1 || !setNonBlocking(socket)
+            || !finishTlsHandshake(ssl, socket, workerSideB, stopping)) {
             SSL_free(ssl);
             SSL_CTX_free(context);
-            ::close(fd);
+            closeSocket(socket);
             return;
         }
 
@@ -463,8 +612,8 @@ struct Link::Impl {
         QByteArray currentFrame;
         std::size_t writeOffset = 0;
         std::array<char, 16 * 1024> readBuffer{};
-        short readInterest = POLLIN;
-        short writeInterest = POLLOUT;
+        short readInterest = kPollRead;
+        short writeInterest = kPollWrite;
 
         while (!stopping.load(std::memory_order_relaxed) && good) {
             bool hasQueued = !currentFrame.isEmpty();
@@ -479,14 +628,14 @@ struct Link::Impl {
                 }
             }
 
-            pollfd pfd{};
-            pfd.fd = fd;
+            PollFd pfd{};
+            pfd.fd = socket;
             pfd.events = readInterest;
             if (hasQueued)
                 pfd.events |= writeInterest;
             const bool sslReadPending = SSL_pending(ssl) > 0;
-            const int pollResult = ::poll(&pfd, 1, sslReadPending ? 0 : 10);
-            if (pollResult < 0 && errno == EINTR)
+            const int pollResult = pollSockets(&pfd, 1, sslReadPending ? 0 : 10);
+            if (pollResult < 0 && isInterrupted(lastSocketError()))
                 continue;
             if (pollResult < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
                 good = false;
@@ -499,7 +648,7 @@ struct Link::Impl {
                 const int readResult = SSL_read(ssl, readBuffer.data(),
                                                 static_cast<int>(readBuffer.size()));
                 if (readResult > 0) {
-                    readInterest = POLLIN;
+                    readInterest = kPollRead;
                     input.append(readBuffer.data(), readResult);
                     if (!processInput(laneIndex, input)) {
                         good = false;
@@ -508,9 +657,9 @@ struct Link::Impl {
                 } else {
                     const int sslError = SSL_get_error(ssl, readResult);
                     if (sslError == SSL_ERROR_WANT_READ)
-                        readInterest = POLLIN;
+                        readInterest = kPollRead;
                     else if (sslError == SSL_ERROR_WANT_WRITE)
-                        readInterest = POLLOUT;
+                        readInterest = kPollWrite;
                     else {
                         good = false;
                         break;
@@ -537,7 +686,7 @@ struct Link::Impl {
                     const int writeResult = SSL_write(ssl, currentFrame.constData() + writeOffset,
                                                       remaining);
                     if (writeResult > 0) {
-                        writeInterest = POLLOUT;
+                        writeInterest = kPollWrite;
                         writeOffset += static_cast<std::size_t>(writeResult);
                         if (writeOffset == static_cast<std::size_t>(currentFrame.size())) {
                             {
@@ -551,9 +700,9 @@ struct Link::Impl {
                     } else {
                         const int sslError = SSL_get_error(ssl, writeResult);
                         if (sslError == SSL_ERROR_WANT_WRITE)
-                            writeInterest = POLLOUT;
+                            writeInterest = kPollWrite;
                         else if (sslError == SSL_ERROR_WANT_READ)
-                            writeInterest = POLLIN;
+                            writeInterest = kPollRead;
                         else {
                             good = false;
                             break;
@@ -569,7 +718,7 @@ struct Link::Impl {
         }
         SSL_free(ssl);
         SSL_CTX_free(context);
-        ::close(fd);
+        closeSocket(socket);
         updateConnection(laneIndex, false);
     }
 
@@ -577,10 +726,12 @@ struct Link::Impl {
                   QByteArray workerToken, const std::array<unsigned char, 32> &workerPsk,
                   bool workerSideB)
     {
+#ifndef _WIN32
         sigset_t blockedSignals;
         ::sigemptyset(&blockedSignals);
         ::sigaddset(&blockedSignals, SIGPIPE);
         ::pthread_sigmask(SIG_BLOCK, &blockedSignals, nullptr);
+#endif
 
         int retryMs = 250;
         bool reportedFailure = false;

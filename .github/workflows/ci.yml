@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-release:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux client and relay dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ pkg-config \
+            qt6-base-dev qt6-declarative-dev liblayershellqtinterface-dev \
+            libssl-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libpulse-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+      - name: Configure Linux Release build
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build desktop client and Linux-only relay
+        run: cmake --build build --parallel
+      - name: Smoke-test Linux CLI and archive executable files
+        run: |
+          ./build/bibilabo --help
+          mkdir -p dist
+          tar -czf dist/bibilabo-linux-x64.tar.gz -C build bibilabo relay/bibilabo-relay
+      - name: Upload Linux client and relay archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: bibilabo-linux-x64-release
+          path: dist/bibilabo-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-release:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-declarative
+            mingw-w64-ucrt-x86_64-qt6-tools
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-gstreamer
+            mingw-w64-ucrt-x86_64-gst-plugins-base
+            mingw-w64-ucrt-x86_64-gst-plugins-good
+            mingw-w64-ucrt-x86_64-gst-plugins-bad
+            mingw-w64-ucrt-x86_64-gst-plugins-ugly
+            mingw-w64-ucrt-x86_64-gst-libav
+            mingw-w64-ucrt-x86_64-ntldd
+      - name: Configure native UCRT64 Release client
+        shell: msys2 {0}
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_PREFIX_PATH="$MINGW_PREFIX"
+      - name: Build Windows desktop client
+        shell: msys2 {0}
+        run: cmake --build build --parallel
+      - name: Package and smoke-test isolated Windows client
+        shell: msys2 {0}
+        run: bash .github/scripts/package-windows.sh build/bibilabo.exe
+      - name: Upload self-contained Windows x64 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: bibilabo-windows-x64-release
+          path: dist/bibilabo-win64/
+          if-no-files-found: error
+          retention-days: 14

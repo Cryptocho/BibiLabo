@@ -1,11 +1,19 @@
 #include "ui.h"
 
+#include <QtGlobal>
+
+#ifndef Q_OS_WIN
 #include <LayerShellQt/Window>
+#else
+#include <QGuiApplication>
+#include <QScreen>
+#endif
 #include <QPainterPath>
 #include <QQmlApplicationEngine>
 #include <QQuickItem>
 #include <QQuickWindow>
 
+#ifndef Q_OS_WIN
 using Layer = LayerShellQt::Window;
 
 static void overlay(QWindow *window, Layer::Anchors anchors, QMargins margins, QString scope)
@@ -19,6 +27,7 @@ static void overlay(QWindow *window, Layer::Anchors anchors, QMargins margins, Q
     layer->setExclusiveZone(0);
     layer->setKeyboardInteractivity(Layer::KeyboardInteractivityNone);
 }
+#endif
 
 void launchUi(QQmlApplicationEngine &engine)
 {
@@ -29,11 +38,20 @@ void launchUi(QQmlApplicationEngine &engine)
 
     auto *pip = shell->findChild<QQuickWindow *>("pip");
     auto *panel = shell->findChild<QQuickItem *>("panel");
+#ifndef Q_OS_WIN
     overlay(shell, Layer::AnchorTop, {0, 6, 0, 0}, QStringLiteral("bibilabo"));
     overlay(pip, {Layer::AnchorBottom, Layer::AnchorRight}, {0, 0, 16, 16}, QStringLiteral("bibilabo-pip"));
+#else
+    if (QScreen *screen = shell->screen() ? shell->screen() : QGuiApplication::primaryScreen()) {
+        const QRect area = screen->availableGeometry();
+        shell->setPosition(area.x() + (area.width() - shell->width()) / 2, area.y() + 6);
+        if (pip)
+            pip->setPosition(area.x() + area.width() - pip->width() - 16,
+                             area.y() + area.height() - pip->height() - 16);
+    }
+#endif
 
-    // Keep the layer surface stable. On Wayland the mask is the input region;
-    // even during expansion clicks outside the rounded panel pass through.
+    // Restrict input to the rounded capsule, including while it animates.
     auto updateMask = [shell, panel, previous = QRectF()]() mutable {
         const QRectF rect(panel->position(), panel->size());
         if (previous == rect)
