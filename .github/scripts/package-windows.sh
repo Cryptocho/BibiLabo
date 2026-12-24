@@ -39,13 +39,19 @@ cp "$scanner" "$stage/gst-plugin-scanner.exe"
 
 # Resolve recursive PE dependencies from the UCRT64 prefix into the app directory.
 copy_prefix_dependencies() {
-    local binary_path=$1 output line dependency unix_path
+    local binary_path=$1 output line dependency library unix_path
     output=$(ntldd -R "$binary_path")
     while IFS= read -r line; do
         [[ "$line" == *' => '* ]] || continue
         dependency=${line#* => }
         dependency=${dependency% \(*}
         if [[ "$dependency" == 'not found' ]]; then
+            library=${line%% => *}
+            library=$(printf '%s\n' "$library" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            library=${library,,}
+            case "$library" in
+                api-ms-*.dll|ext-ms-*.dll) continue ;;
+            esac
             printf 'Unresolved DLL dependency of %s: %s\n' "$binary_path" "$line" >&2
             return 1
         fi
@@ -60,7 +66,7 @@ while IFS= read -r -d '' file; do
     copy_prefix_dependencies "$file"
 done < <(find "$stage" -type f \( -iname '*.dll' -o -iname '*.exe' \) -print0)
 
-# Use synthetic sidecar credentials only for smoke testing; never include them in the ZIP.
+# Use synthetic sidecar credentials only for smoke testing; never upload them.
 cat > "$stage/B.env" <<'EOF'
 export BIBILABO_HOST='127.0.0.1'
 export BIBILABO_PORT='1'

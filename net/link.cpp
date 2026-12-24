@@ -135,26 +135,26 @@ int socketConnect(Socket socket, const sockaddr *address, std::size_t addressLen
 #endif
 }
 
-bool initializeSockets()
+int initializeSockets()
 {
 #ifdef _WIN32
     struct Runtime {
-        bool ready = false;
+        int error = 0;
         Runtime()
         {
             WSADATA data{};
-            ready = ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+            error = ::WSAStartup(MAKEWORD(2, 2), &data);
         }
         ~Runtime()
         {
-            if (ready)
+            if (error == 0)
                 ::WSACleanup();
         }
     };
     static const Runtime runtime;
-    return runtime.ready;
+    return runtime.error;
 #else
-    return true;
+    return 0;
 #endif
 }
 
@@ -806,6 +806,13 @@ void Link::start(QString host, quint16 port, QString token, QString key, bool si
         keyBytes.fill('\0');
         key.fill(QChar('\0'));
         emit error(QStringLiteral("Link requires a host, non-zero port, and 64-hex token and PSK"));
+        return;
+    }
+    const int socketInitError = initializeSockets();
+    if (socketInitError != 0) {
+        keyBytes.fill('\0');
+        key.fill(QChar('\0'));
+        emit error(QStringLiteral("Socket initialization failed (%1)").arg(socketInitError));
         return;
     }
     QByteArray normalizedToken = lowerHex(tokenBytes);
