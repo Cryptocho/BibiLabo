@@ -1,5 +1,6 @@
 /build/
 /dist/
+config.env
 /A.env
 /B.env
 /cmake-build-*/

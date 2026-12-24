@@ -70,12 +70,12 @@ for file in "$stage/bibilabo.exe" "$stage/gst-plugin-scanner.exe" \
 done
 
 # Use synthetic sidecar credentials only for smoke testing; never upload them.
-cat > "$stage/B.env" <<'EOF'
-export BIBILABO_HOST='127.0.0.1'
-export BIBILABO_PORT='1'
-export BIBILABO_SIDE='B'
-export BIBILABO_TOKEN='0000000000000000000000000000000000000000000000000000000000000000'
-export BIBILABO_KEY='0000000000000000000000000000000000000000000000000000000000000000'
+cat > "$stage/config.env" <<'EOF'
+BIBILABO_HOST=127.0.0.1
+BIBILABO_PORT=1
+BIBILABO_SIDE=B
+BIBILABO_TOKEN=0000000000000000000000000000000000000000000000000000000000000000
+BIBILABO_KEY=0000000000000000000000000000000000000000000000000000000000000000
 EOF
 
 # Keep the app's PATH free of MSYS2/Qt/GStreamer development installs.
@@ -90,7 +90,7 @@ QT_QUICK_BACKEND=software \
     -u QT_QPA_PLATFORM_PLUGIN_PATH \
     "$stage/bibilabo.exe" --smoke-test
 
-rm -f "$stage/B.env" "$stage/gst-registry-smoke.bin"*
+rm -f "$stage/config.env" "$stage/gst-registry-smoke.bin"*
 if find "$stage" -type f -iname '*.env' -print -quit | grep -q .; then
     printf 'Refusing to package an environment configuration file.\n' >&2
     exit 1
