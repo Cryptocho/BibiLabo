@@ -18,6 +18,8 @@ Window {
     property real progress: expanded ? 1 : 0
     Behavior on progress { NumberAnimation { duration: 190; easing.type: Easing.OutCubic } }
 
+    Diagnostics { id: diagnostics }
+
     Viewer {
         id: viewer
         onSwitchMode: {
@@ -199,24 +201,41 @@ Window {
                     onClicked: session.setSystemAudio(!session.systemAudio)
                 }
             }
-            Column {
+            Row {
                 width: parent.width
-                spacing: 4
-                Text {
-                    width: parent.width
-                    text: "中转：" + session.relayStatus
-                    wrapMode: Text.Wrap
-                    color: "#aeb9c9"
-                    font.family: "Noto Sans CJK SC"
-                    font.pixelSize: 12
+                spacing: 8
+                Column {
+                    width: parent.width - inspect.width - parent.spacing
+                    spacing: 4
+                    Text {
+                        width: parent.width
+                        text: "中转：" + session.relayStatus
+                        wrapMode: Text.Wrap
+                        color: "#aeb9c9"
+                        font.family: "Noto Sans CJK SC"
+                        font.pixelSize: 12
+                    }
+                    Text {
+                        width: parent.width
+                        text: "对方：" + session.peerStatus
+                        wrapMode: Text.Wrap
+                        color: "#aeb9c9"
+                        font.family: "Noto Sans CJK SC"
+                        font.pixelSize: 12
+                    }
                 }
-                Text {
-                    width: parent.width
-                    text: "对方：" + session.peerStatus
-                    wrapMode: Text.Wrap
-                    color: "#aeb9c9"
-                    font.family: "Noto Sans CJK SC"
-                    font.pixelSize: 12
+                KeyButton {
+                    id: inspect
+                    anchors.verticalCenter: parent.verticalCenter
+                    symbol: Glyph.Pulse
+                    text: "诊断"
+                    onClicked: {
+                        if (diagnostics.visibility === Window.Minimized)
+                            diagnostics.showNormal()
+                        else
+                            diagnostics.show()
+                        diagnostics.requestActivate()
+                    }
                 }
             }
             Rectangle {

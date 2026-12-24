@@ -3,7 +3,7 @@ import QtQuick.Shapes
 
 Shape {
     id: glyph
-    enum Symbol { Mic, Share, Sound, Power, Screen, Pip, Expand, Restore, Close, Alert }
+    enum Symbol { Mic, Share, Sound, Power, Screen, Pip, Expand, Restore, Close, Alert, Pulse, Copy }
 
     required property int symbol
     property color ink: "white"
@@ -29,6 +29,8 @@ Shape {
                 case Glyph.Restore: return "M3 8h5V3 M12 3v5h5 M17 12h-5v5 M8 17v-5H3"
                 case Glyph.Close: return "M5 5l10 10 M5 15 15 5"
                 case Glyph.Alert: return "M10 2a8 8 0 1 0 .01 0z M10 6v5 M10 14v.1"
+                case Glyph.Pulse: return "M1.5 10H6L9 3l3 14 2.5-7h4"
+                case Glyph.Copy: return "M7 7h10v11H7z M3 13V2h10"
                 }
                 return ""
             }

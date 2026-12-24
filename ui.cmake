@@ -10,6 +10,7 @@ qt_add_resources(bibilabo shell
     PREFIX "/"
     FILES
         ui/Capsule.qml
+        ui/Diagnostics.qml
         ui/Glyph.qml
         ui/KeyButton.qml
         ui/Viewer.qml

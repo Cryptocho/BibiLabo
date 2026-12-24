@@ -14,12 +14,16 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <limits>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <linux/sockios.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace {
@@ -27,7 +31,10 @@ namespace {
 constexpr std::size_t kPrefaceSize = 71;
 constexpr char kMagicV1[] = "BBL1";
 constexpr char kMagicV2[] = "BBL2";
+constexpr char kStatsMagic[] = "BBS1";
 constexpr std::size_t kBufferSize = 64U * 1024U;
+// Fixed BBS1 reply: header, two lanes of socket/forwarding metrics, then CPU ms total.
+constexpr std::size_t kStatsReplySize = 109U;
 constexpr int kAdmissionTimeoutMs = 3000;
 constexpr int kPendingTimeoutMs = 30000;
 constexpr int kReplyTimeoutMs = 1000;
@@ -141,6 +148,30 @@ AdmissionResult validateAdmission(const std::array<unsigned char, kPrefaceSize> 
     return AdmissionResult::Accepted;
 }
 
+bool validateStatsRequest(const std::array<unsigned char, kPrefaceSize> &preface,
+                          const std::string &expectedToken, int &side)
+{
+    if (std::memcmp(preface.data(), kStatsMagic, 4) != 0
+        || preface[4] != 1 || preface[5] != 0 || preface[6] > 1)
+        return false;
+    const auto *token = reinterpret_cast<const char *>(preface.data() + 7);
+    const std::string_view presented(token, 64);
+    if (!validHex(presented))
+        return false;
+    unsigned int difference = 0;
+    for (std::size_t index = 0; index < presented.size(); ++index) {
+        char value = presented[index];
+        if (value >= 'A' && value <= 'F')
+            value = static_cast<char>(value - 'A' + 'a');
+        difference |= static_cast<unsigned int>(
+            static_cast<unsigned char>(value) ^ static_cast<unsigned char>(expectedToken[index]));
+    }
+    if (difference != 0)
+        return false;
+    side = preface[6];
+    return true;
+}
+
 bool sendReply(int fd, char reply)
 {
     const auto deadline = std::chrono::steady_clock::now()
@@ -250,6 +281,124 @@ struct ByteQueue {
     }
 };
 
+struct TcpMetrics {
+    bool rttAvailable = false;
+    bool retransAvailable = false;
+    bool sendQueueAvailable = false;
+    std::uint32_t rttMs = 0;
+    std::uint32_t retransmissions = 0;
+    std::uint32_t sendQueueBytes = 0;
+    std::uint32_t forwardQueueBytes = 0;
+};
+
+struct RelayStats {
+    std::array<std::array<TcpMetrics, 2>, 2> tcp{};
+    // [lane][0] is A→B, [lane][1] is B→A; reset only when a new pair starts.
+    std::array<std::array<std::uint64_t, 2>, 2> forwarded{};
+};
+
+TcpMetrics sampleTcpMetrics(int fd)
+{
+    TcpMetrics metrics;
+    tcp_info info{};
+    socklen_t infoLength = sizeof(info);
+    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &infoLength) == 0) {
+        metrics.rttAvailable = true;
+        metrics.retransAvailable = true;
+        metrics.rttMs = (info.tcpi_rtt + 500U) / 1000U;
+        metrics.retransmissions = info.tcpi_total_retrans;
+    }
+    int queued = 0;
+    if (::ioctl(fd, SIOCOUTQ, &queued) == 0 && queued >= 0) {
+        metrics.sendQueueAvailable = true;
+        metrics.sendQueueBytes = static_cast<std::uint32_t>(queued);
+    }
+    return metrics;
+}
+
+void putU32(std::array<unsigned char, kStatsReplySize> &reply, std::size_t &offset,
+            std::uint32_t value)
+{
+    reply[offset++] = static_cast<unsigned char>((value >> 24U) & 0xffU);
+    reply[offset++] = static_cast<unsigned char>((value >> 16U) & 0xffU);
+    reply[offset++] = static_cast<unsigned char>((value >> 8U) & 0xffU);
+    reply[offset++] = static_cast<unsigned char>(value & 0xffU);
+}
+
+void putU64(std::array<unsigned char, kStatsReplySize> &reply, std::size_t &offset,
+            std::uint64_t value)
+{
+    for (int shift = 56; shift >= 0; shift -= 8)
+        reply[offset++] = static_cast<unsigned char>((value >> shift) & 0xffU);
+}
+
+std::uint64_t processCpuMilliseconds()
+{
+    timespec cpuTime{};
+    if (::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpuTime) != 0)
+        return 0;
+    return static_cast<std::uint64_t>(cpuTime.tv_sec) * 1000U
+        + static_cast<std::uint64_t>(cpuTime.tv_nsec / 1000000L);
+}
+
+bool sendStatsReply(int fd, RelayStats &stats, std::mutex &stateMutex)
+{
+    std::array<unsigned char, kStatsReplySize> reply{};
+    std::memcpy(reply.data(), kStatsMagic, 4);
+    reply[4] = 1;
+    std::size_t offset = 5;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        for (int lane = 0; lane < 2; ++lane) {
+            for (int endpoint = 0; endpoint < 2; ++endpoint) {
+                const TcpMetrics &metrics = stats.tcp[lane][endpoint];
+                putU32(reply, offset, metrics.rttAvailable
+                    ? metrics.rttMs : std::numeric_limits<std::uint32_t>::max());
+                putU32(reply, offset, metrics.retransAvailable
+                    ? std::min(metrics.retransmissions,
+                               std::numeric_limits<std::uint32_t>::max() - 1U)
+                    : std::numeric_limits<std::uint32_t>::max());
+                putU32(reply, offset, metrics.sendQueueAvailable
+                    ? metrics.sendQueueBytes : std::numeric_limits<std::uint32_t>::max());
+                putU32(reply, offset, metrics.forwardQueueBytes);
+            }
+            for (int direction = 0; direction < 2; ++direction) {
+                putU64(reply, offset, stats.forwarded[lane][direction]);
+            }
+        }
+    }
+    putU64(reply, offset, processCpuMilliseconds());
+    if (offset != reply.size())
+        return false;
+
+    std::size_t sent = 0;
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(kReplyTimeoutMs);
+    while (sent < reply.size() && !g_stopping) {
+        const ssize_t count = ::send(fd, reply.data() + sent, reply.size() - sent,
+                                     MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (count > 0) {
+            sent += static_cast<std::size_t>(count);
+            continue;
+        }
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+            return false;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            return false;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - now).count();
+        pollfd pfd{fd, POLLOUT, 0};
+        const int result = ::poll(&pfd, 1,
+                                  static_cast<int>(std::max<std::int64_t>(1, remaining)));
+        if (result <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+            return false;
+    }
+    return sent == reply.size();
+}
+
 bool makeNonblocking(int fd)
 {
     const int flags = ::fcntl(fd, F_GETFL, 0);
@@ -257,12 +406,18 @@ bool makeNonblocking(int fd)
 }
 
 void forwardPair(int first, int second, int lane, bool firstV2, bool secondV2,
-                 std::array<bool, 2> &busy, std::mutex &stateMutex)
+                 std::array<bool, 2> &busy, std::mutex &stateMutex, RelayStats &stats)
 {
+    {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        stats.tcp[lane] = {};
+        stats.forwarded[lane] = {};
+    }
     if ((firstV2 && !sendReply(first, 'P')) || (secondV2 && !sendReply(second, 'P'))) {
         closeSocket(first);
         closeSocket(second);
         std::lock_guard<std::mutex> lock(stateMutex);
+        stats.tcp[lane] = {};
         busy[lane] = false;
         return;
     }
@@ -270,7 +425,22 @@ void forwardPair(int first, int second, int lane, bool firstV2, bool secondV2,
     ByteQueue firstToSecond;
     ByteQueue secondToFirst;
     bool open = true;
+    auto nextSample = std::chrono::steady_clock::now();
     while (open && !g_stopping) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextSample) {
+            TcpMetrics firstMetrics = sampleTcpMetrics(first);
+            TcpMetrics secondMetrics = sampleTcpMetrics(second);
+            // Each forward queue is named for its destination endpoint.
+            firstMetrics.forwardQueueBytes = static_cast<std::uint32_t>(secondToFirst.size);
+            secondMetrics.forwardQueueBytes = static_cast<std::uint32_t>(firstToSecond.size);
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                stats.tcp[lane][0] = firstMetrics;
+                stats.tcp[lane][1] = secondMetrics;
+            }
+            nextSample = now + std::chrono::seconds(1);
+        }
         pollfd descriptors[2]{};
         descriptors[0].fd = first;
         descriptors[0].events = (firstToSecond.freeSpace() > 0 ? POLLIN : 0)
@@ -309,23 +479,28 @@ void forwardPair(int first, int second, int lane, bool firstV2, bool secondV2,
         if (descriptors[0].revents & POLLOUT) {
             const ssize_t count = ::send(first, secondToFirst.writePointer(),
                                          secondToFirst.writeSpan(), MSG_NOSIGNAL);
-            if (count > 0)
+            if (count > 0) {
                 secondToFirst.consumed(static_cast<std::size_t>(count));
-            else if (count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                std::lock_guard<std::mutex> lock(stateMutex);
+                stats.forwarded[lane][1] += static_cast<std::uint64_t>(count);
+            } else if (count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
                 open = false;
         }
         if (descriptors[1].revents & POLLOUT) {
             const ssize_t count = ::send(second, firstToSecond.writePointer(),
                                          firstToSecond.writeSpan(), MSG_NOSIGNAL);
-            if (count > 0)
+            if (count > 0) {
                 firstToSecond.consumed(static_cast<std::size_t>(count));
-            else if (count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                std::lock_guard<std::mutex> lock(stateMutex);
+                stats.forwarded[lane][0] += static_cast<std::uint64_t>(count);
+            } else if (count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
                 open = false;
         }
     }
     closeSocket(first);
     closeSocket(second);
     std::lock_guard<std::mutex> lock(stateMutex);
+    stats.tcp[lane] = {};
     busy[lane] = false;
 }
 
@@ -421,6 +596,7 @@ int main(int argc, char **argv)
     std::array<std::array<Pending, 2>, 2> pending{};
     std::array<bool, 2> busy{false, false};
     std::array<std::thread, 2> workers;
+    RelayStats stats;
     std::mutex stateMutex;
 
     while (!g_stopping) {
@@ -466,7 +642,15 @@ int main(int argc, char **argv)
             int lane = 0;
             int side = 0;
             bool version2 = false;
-            const AdmissionResult admission = readPreface(accepted, preface)
+            const bool gotPreface = readPreface(accepted, preface);
+            if (gotPreface && std::memcmp(preface.data(), kStatsMagic, 4) == 0) {
+                int statsSide = 0;
+                if (validateStatsRequest(preface, token, statsSide))
+                    sendStatsReply(accepted, stats, stateMutex);
+                closeSocket(accepted);
+                continue;
+            }
+            const AdmissionResult admission = gotPreface
                 ? validateAdmission(preface, token, lane, side, version2)
                 : AdmissionResult::Malformed;
             if (admission != AdmissionResult::Accepted) {
@@ -526,7 +710,7 @@ int main(int argc, char **argv)
                 if (workers[lane].joinable())
                     workers[lane].join();
                 workers[lane] = std::thread(forwardPair, first, second, lane, firstV2, secondV2,
-                                             std::ref(busy), std::ref(stateMutex));
+                                             std::ref(busy), std::ref(stateMutex), std::ref(stats));
             }
         }
     }

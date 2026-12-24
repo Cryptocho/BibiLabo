@@ -2,6 +2,8 @@
 
 #include <gst/app/gstappsrc.h>
 #include <QCoreApplication>
+#include <algorithm>
+#include <utility>
 
 namespace {
 bool excluded(pa_proplist *props)
@@ -13,20 +15,47 @@ bool excluded(pa_proplist *props)
         || property(PA_PROP_APPLICATION_NAME) == "BibiLabo"
         || property(PA_PROP_APPLICATION_PROCESS_ID) == QByteArray::number(QCoreApplication::applicationPid());
 }
+}
 
-void forward(pa_stream *stream, size_t, void *data)
+void Monitor::forward(pa_stream *stream, size_t, void *data)
 {
+    auto &input = *static_cast<Input *>(data);
     const void *pcm;
     size_t size;
     if (pa_stream_peek(stream, &pcm, &size) < 0 || !size)
         return;
     if (pcm) {
+        auto &monitor = input.monitor;
+        monitor.lastPcm.start();
+        ++monitor.buffers;
+        auto *bytes = static_cast<const guint8 *>(pcm);
+        for (size_t i = 0; i + 1 < size; i += 2)
+            monitor.peak = std::max(monitor.peak, std::abs(int(qint16(GST_READ_UINT16_LE(bytes + i)))));
         auto *buffer = gst_buffer_new_allocate(nullptr, size, nullptr);
         gst_buffer_fill(buffer, 0, pcm, size);
-        gst_app_src_push_buffer(GST_APP_SRC(data), buffer);
+        if (gst_app_src_push_buffer(GST_APP_SRC(input.source), buffer) != GST_FLOW_OK)
+            monitor.failed = true;
     }
     pa_stream_drop(stream);
 }
+
+void Monitor::takeStats(QVariantMap &stats)
+{
+    int ready = 0, known = 0, muted = 0;
+    for (const auto &[index, input] : inputs) {
+        if (pa_stream_get_state(input.stream) != PA_STREAM_READY)
+            continue;
+        ++ready;
+        known += input.muted.has_value();
+        muted += input.muted.value_or(false);
+    }
+    stats["systemMonitors"] = ready;
+    if (known == ready)
+        stats["systemMonitorsMuted"] = muted;
+    stats["systemMonitorPcm"] = std::exchange(buffers, 0);
+    stats["systemMonitorPeak"] = std::exchange(peak, 0) / 32768.;
+    if (lastPcm.isValid())
+        stats["systemMonitorAgeMs"] = lastPcm.elapsed();
 }
 
 Monitor::Monitor(GstElement *pipeline)
@@ -65,7 +94,8 @@ void Monitor::ready(pa_context *context, void *data)
     const auto state = pa_context_get_state(context);
     if (state == PA_CONTEXT_READY) {
         pa_context_set_subscribe_callback(context, changed, data);
-        auto *sub = pa_context_subscribe(context, PA_SUBSCRIPTION_MASK_SINK_INPUT,
+        const auto mask = pa_subscription_mask_t(PA_SUBSCRIPTION_MASK_SINK_INPUT | PA_SUBSCRIPTION_MASK_SOURCE_OUTPUT);
+        auto *sub = pa_context_subscribe(context, mask,
             [](pa_context *, int ok, void *data) {
                 if (!ok)
                     static_cast<Monitor *>(data)->failed = true;
@@ -81,9 +111,36 @@ void Monitor::ready(pa_context *context, void *data)
     }
 }
 
+void Monitor::queryMute(uint32_t index)
+{
+    // Resolve by stream index again on reply: short-lived streams can be gone.
+    auto *op = pa_context_get_source_output_info(context, index,
+        [](pa_context *, const pa_source_output_info *info, int, void *data) {
+            if (!info)
+                return;
+            for (auto &[id, input] : static_cast<Monitor *>(data)->inputs) {
+                if (pa_stream_get_index(input.stream) == info->index) {
+                    input.muted = info->mute || (info->has_volume && pa_cvolume_is_muted(&info->volume));
+                    break;
+                }
+            }
+        }, this);
+    if (op)
+        pa_operation_unref(op);
+}
+
 void Monitor::changed(pa_context *context, pa_subscription_event_type_t event, uint32_t index, void *data)
 {
     auto &self = *static_cast<Monitor *>(data);
+    if ((event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SOURCE_OUTPUT) {
+        if ((event & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_CHANGE) {
+            for (const auto &[id, input] : self.inputs) {
+                if (pa_stream_get_index(input.stream) == index)
+                    self.queryMute(index);
+            }
+        }
+        return;
+    }
     if ((event & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_REMOVE) {
         self.remove(index);
     } else if ((event & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_NEW) {
@@ -120,6 +177,8 @@ void Monitor::found(pa_context *context, const pa_sink_input_info *info, int end
     }
 
     pa_stream_set_state_callback(stream, [](pa_stream *stream, void *data) {
+        if (pa_stream_get_state(stream) == PA_STREAM_READY)
+            static_cast<Monitor *>(data)->queryMute(pa_stream_get_index(stream));
         if (pa_stream_get_state(stream) != PA_STREAM_FAILED)
             return;
         // Short-lived sounds can disappear before the monitor connects.
@@ -133,12 +192,12 @@ void Monitor::found(pa_context *context, const pa_sink_input_info *info, int end
                  "max-bytes", guint64(frame) * 10, "leaky-type", GST_APP_LEAKY_TYPE_DOWNSTREAM, nullptr);
     gst_caps_unref(caps);
     gst_bin_add(GST_BIN(self.pipeline), src);
-    self.inputs.emplace(info->index, Input{stream, src});
+    auto input = self.inputs.emplace(info->index, Input{self, stream, src, {}}).first;
     if (!gst_element_link(src, self.mixer) || !gst_element_sync_state_with_parent(src)) {
         self.failed = true;
         return;
     }
-    pa_stream_set_read_callback(stream, forward, src);
+    pa_stream_set_read_callback(stream, forward, &input->second);
 }
 
 void Monitor::remove(uint32_t index)
@@ -146,7 +205,7 @@ void Monitor::remove(uint32_t index)
     auto node = inputs.extract(index);
     if (node.empty())
         return;
-    const auto [stream, source] = node.mapped();
+    const auto &[monitor, stream, source, muted] = node.mapped();
     pa_stream_set_state_callback(stream, nullptr, nullptr);
     pa_stream_set_read_callback(stream, nullptr, nullptr);
     pa_stream_disconnect(stream);

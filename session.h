@@ -3,8 +3,11 @@
 #include "api.h"
 
 #include <array>
+#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
+#include <QTimer>
+#include <QVariantMap>
 
 class Session final : public QObject {
     Q_OBJECT
@@ -20,6 +23,10 @@ class Session final : public QObject {
     Q_PROPERTY(float level READ level NOTIFY levelChanged)
     Q_PROPERTY(float voiceVolume READ voiceVolume NOTIFY voiceVolumeChanged)
     Q_PROPERTY(float systemVolume READ systemVolume NOTIFY systemVolumeChanged)
+    Q_PROPERTY(QVariantMap localStats READ localStats NOTIFY statsChanged)
+    Q_PROPERTY(QVariantMap peerStats READ peerStats NOTIFY statsChanged)
+    Q_PROPERTY(QVariantMap relayStats READ relayStats NOTIFY statsChanged)
+    Q_PROPERTY(QString diagnosticHint READ diagnosticHint NOTIFY statsChanged)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QImage frame READ frame NOTIFY frameChanged)
 
@@ -39,6 +46,10 @@ public:
     float level() const;
     float voiceVolume() const;
     float systemVolume() const;
+    QVariantMap localStats() const;
+    QVariantMap peerStats() const;
+    QVariantMap relayStats() const;
+    QString diagnosticHint() const;
     QString error() const;
     QImage frame() const;
 
@@ -59,6 +70,7 @@ signals:
     void levelChanged();
     void voiceVolumeChanged();
     void systemVolumeChanged();
+    void statsChanged();
     void errorChanged();
     void frameChanged();
 
@@ -71,6 +83,10 @@ private:
     void setViewing(bool viewing);
     void setLevel(float level);
     void setError(QString message);
+    void sampleStats();
+    void handleControl(QByteArray packet);
+    void clearRemoteStats();
+    void updateDiagnosticHint();
 
     Link link_;
     Video video_;
@@ -87,6 +103,19 @@ private:
     float level_ = 0.0f;
     float voiceVolume_ = 1.0f;
     float systemVolume_ = 1.0f;
+    QVariantMap localStats_;
+    QVariantMap peerStats_;
+    QVariantMap relayStats_;
+    QString diagnosticHint_;
+    QTimer statsTimer_;
+    QElapsedTimer statsClock_;
+    qint64 lastStatsSampleAtMs_ = -1;
+    qint64 peerStatsReceivedAtMs_ = -1;
+    qint64 peerRttUpdatedAtMs_ = -1;
+    quint32 pendingPingNonce_ = 0;
+    std::array<quint32, 4> recentPingNonces_{};
+    std::array<qint64, 4> recentPingTimes_{{-1, -1, -1, -1}};
+    double peerRttMs_ = -1.0;
     QString error_;
     QImage frame_;
 };

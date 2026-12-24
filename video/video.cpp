@@ -24,6 +24,7 @@
 #include <atomic>
 #include <functional>
 #include <utility>
+#include <QVariantMap>
 
 #ifndef Q_OS_WIN
 #include <unistd.h>
@@ -142,6 +143,20 @@ struct Video::Impl {
     std::atomic<quint64> decoderEpoch{0};
     std::atomic_bool packetQueued{false};
     std::atomic_bool frameQueued{false};
+    std::atomic<quint64> captureFrames{0};
+    std::atomic<quint64> encodedFrames{0};
+    std::atomic<quint64> txPackets{0};
+    std::atomic<quint64> txBytes{0};
+    std::atomic<quint64> txDroppedPackets{0};
+    std::atomic<quint64> rxPackets{0};
+    std::atomic<quint64> rxBytes{0};
+    std::atomic<quint64> decoderOverflowDrops{0};
+    std::atomic<quint64> decodedFrames{0};
+    std::atomic<quint64> decodeQueueDrops{0};
+    std::atomic<int> captureWidth{0};
+    std::atomic<int> captureHeight{0};
+    std::atomic<int> decodeWidth{0};
+    std::atomic<int> decodeHeight{0};
 
     GstElement *capturePipeline = nullptr;
     GstElement *decoderPipeline = nullptr;
@@ -434,6 +449,7 @@ struct Video::Impl {
             return GST_FLOW_OK;
         }
 
+        impl->encodedFrames.fetch_add(1, std::memory_order_relaxed);
         if (!impl->packetQueued.exchange(true, std::memory_order_acq_rel)) {
             QByteArray packet(reinterpret_cast<const char *>(mapped.data),
                               static_cast<qsizetype>(mapped.size));
@@ -448,10 +464,16 @@ struct Video::Impl {
                         state->sendingNotified = true;
                         emit video->sending(true);
                     }
-                    if (state->captureEpoch.load(std::memory_order_acquire) == epoch && state->captureActive)
+                    if (state->captureEpoch.load(std::memory_order_acquire) == epoch && state->captureActive) {
+                        state->txPackets.fetch_add(1, std::memory_order_relaxed);
+                        state->txBytes.fetch_add(static_cast<quint64>(packet.size()),
+                                                 std::memory_order_relaxed);
                         emit video->packet(std::move(packet));
+                    }
                 }
             }, Qt::QueuedConnection);
+        } else {
+            impl->txDroppedPackets.fetch_add(1, std::memory_order_relaxed);
         }
 
         gst_buffer_unmap(buffer, &mapped);
@@ -483,6 +505,8 @@ struct Video::Impl {
             if (width > 0 && height > 0 && width <= 16384 && height <= 16384 &&
                 gst_video_frame_map(&mappedFrame, &info, buffer, GST_MAP_READ)) {
                 mapped = true;
+                impl->decodeWidth.store(static_cast<int>(width), std::memory_order_relaxed);
+                impl->decodeHeight.store(static_cast<int>(height), std::memory_order_relaxed);
                 const auto *pixels = static_cast<const uchar *>(GST_VIDEO_FRAME_PLANE_DATA(&mappedFrame, 0));
                 const gint stride = GST_VIDEO_FRAME_PLANE_STRIDE(&mappedFrame, 0);
                 if (pixels && stride >= static_cast<gint>(width * 4)) {
@@ -499,18 +523,53 @@ struct Video::Impl {
             gst_video_frame_unmap(&mappedFrame);
         gst_sample_unref(sample);
 
-        if (!image.isNull() && !impl->frameQueued.exchange(true, std::memory_order_acq_rel)) {
-            const quint64 epoch = context->epoch;
-            Video *video = impl->owner;
-            QMetaObject::invokeMethod(video,
-                                      [video, epoch, image = std::move(image)]() mutable {
-                auto *state = video->d;
-                state->frameQueued.store(false, std::memory_order_release);
-                if (state->decoderEpoch.load(std::memory_order_acquire) == epoch)
-                    emit video->frame(std::move(image));
-            }, Qt::QueuedConnection);
+        if (!image.isNull()) {
+            impl->decodedFrames.fetch_add(1, std::memory_order_relaxed);
+            if (!impl->frameQueued.exchange(true, std::memory_order_acq_rel)) {
+                const quint64 epoch = context->epoch;
+                Video *video = impl->owner;
+                QMetaObject::invokeMethod(video,
+                                          [video, epoch, image = std::move(image)]() mutable {
+                    auto *state = video->d;
+                    state->frameQueued.store(false, std::memory_order_release);
+                    if (state->decoderEpoch.load(std::memory_order_acquire) == epoch)
+                        emit video->frame(std::move(image));
+                }, Qt::QueuedConnection);
+            } else {
+                impl->decodeQueueDrops.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         return GST_FLOW_OK;
+    }
+
+    static GstPadProbeReturn captureProbe(GstPad *, GstPadProbeInfo *info, gpointer data)
+    {
+        auto *context = static_cast<PipelineContext *>(data);
+        Impl *impl = context->impl;
+        if (impl->captureEpoch.load(std::memory_order_acquire) != context->epoch)
+            return GST_PAD_PROBE_OK;
+
+        const GstPadProbeType type = GST_PAD_PROBE_INFO_TYPE(info);
+        if (type & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) {
+            GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
+            if (event && GST_EVENT_TYPE(event) == GST_EVENT_CAPS) {
+                GstCaps *caps = nullptr;
+                gst_event_parse_caps(event, &caps);
+                if (caps && !gst_caps_is_empty(caps)) {
+                    const GstStructure *structure = gst_caps_get_structure(caps, 0);
+                    int width = 0;
+                    int height = 0;
+                    if (gst_structure_get_int(structure, "width", &width) &&
+                        gst_structure_get_int(structure, "height", &height)) {
+                        impl->captureWidth.store(width, std::memory_order_relaxed);
+                        impl->captureHeight.store(height, std::memory_order_relaxed);
+                    }
+                }
+            }
+        } else if (type & GST_PAD_PROBE_TYPE_BUFFER) {
+            impl->captureFrames.fetch_add(1, std::memory_order_relaxed);
+        }
+        return GST_PAD_PROBE_OK;
     }
 
     static void decoderPadAdded(GstElement *, GstPad *pad, gpointer data)
@@ -615,17 +674,17 @@ struct Video::Impl {
         }
 
         source = QStringLiteral(
-            "pipewiresrc fd=%1 path=%2 do-timestamp=true max-buffers=3 on-disconnect=error")
+            "pipewiresrc name=capture-source fd=%1 path=%2 do-timestamp=true max-buffers=3 on-disconnect=error")
             .arg(pipewireFd)
             .arg(node);
 #else
         Q_UNUSED(node);
         source = QStringLiteral(
-            "d3d11screencapturesrc monitor-index=-1 show-cursor=true ! "
+            "d3d11screencapturesrc name=capture-source monitor-index=-1 show-cursor=true ! "
             "video/x-raw,format=BGRA");
 #endif
         const QString description = source + QStringLiteral(
-            " ! queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
+            " ! queue name=capture-queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
             "videorate drop-only=true max-rate=30 ! videoconvert n-threads=2 ! "
             "video/x-raw,format=Y444 ! "
             "x264enc tune=zerolatency speed-preset=veryfast pass=qual quantizer=16 "
@@ -650,9 +709,12 @@ struct Video::Impl {
         }
 
         GstElement *sinkElement = gst_bin_get_by_name(GST_BIN(pipeline), "encoded");
-        if (!sinkElement || !GST_IS_APP_SINK(sinkElement)) {
+        GstElement *sourceElement = gst_bin_get_by_name(GST_BIN(pipeline), "capture-source");
+        if (!sinkElement || !GST_IS_APP_SINK(sinkElement) || !sourceElement) {
             if (sinkElement)
                 gst_object_unref(sinkElement);
+            if (sourceElement)
+                gst_object_unref(sourceElement);
             gst_object_unref(pipeline);
 #ifndef Q_OS_WIN
             ::close(pipewireFd);
@@ -662,6 +724,23 @@ struct Video::Impl {
         }
 
         auto *context = new PipelineContext{this, epoch, false};
+        GstPad *sourcePad = gst_element_get_static_pad(sourceElement, "src");
+        gst_object_unref(sourceElement);
+        if (!sourcePad) {
+            gst_object_unref(sinkElement);
+            gst_object_unref(pipeline);
+#ifndef Q_OS_WIN
+            ::close(pipewireFd);
+#endif
+            delete context;
+            failCapture(epoch, QStringLiteral("The screen-capture source has no output pad."), true);
+            return;
+        }
+        gst_pad_add_probe(sourcePad,
+                          static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER |
+                                                        GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM),
+                          &Impl::captureProbe, context, nullptr);
+        gst_object_unref(sourcePad);
         GstAppSinkCallbacks callbacks{};
         callbacks.new_sample = &Impl::encodedSample;
         gst_app_sink_set_callbacks(GST_APP_SINK(sinkElement), &callbacks, context, nullptr);
@@ -688,6 +767,8 @@ struct Video::Impl {
         captureContext = nullptr;
         captureActive = false;
         sendingNotified = false;
+        captureWidth.store(0, std::memory_order_relaxed);
+        captureHeight.store(0, std::memory_order_relaxed);
 #ifndef Q_OS_WIN
         remoteFd = QDBusUnixFileDescriptor();
 #endif
@@ -699,6 +780,8 @@ struct Video::Impl {
         decoderSource = nullptr;
         delete decoderContext;
         decoderContext = nullptr;
+        decodeWidth.store(0, std::memory_order_relaxed);
+        decodeHeight.store(0, std::memory_order_relaxed);
     }
 
     void decoderFailed(quint64 epoch, const QString &message)
@@ -831,6 +914,8 @@ struct Video::Impl {
             stopDecoderPipeline();
             return;
         }
+        rxPackets.fetch_add(1, std::memory_order_relaxed);
+        rxBytes.fetch_add(static_cast<quint64>(packet.size()), std::memory_order_relaxed);
         if (static_cast<quint64>(packet.size()) > kMaxEncodedPacket) {
             decoderEpoch.fetch_add(1, std::memory_order_acq_rel);
             stopDecoderPipeline();
@@ -843,9 +928,11 @@ struct Video::Impl {
             return;
         const guint64 queuedBytes = gst_app_src_get_current_level_bytes(GST_APP_SRC(decoderSource));
         const guint64 queuedBuffers = gst_app_src_get_current_level_buffers(GST_APP_SRC(decoderSource));
-        if (queuedBytes + static_cast<guint64>(packet.size()) > kMaxQueuedEncodedBytes ||
-            queuedBuffers >= kMaxQueuedEncodedBuffers)
+        if (queuedBytes + static_cast<quint64>(packet.size()) > kMaxQueuedEncodedBytes ||
+            queuedBuffers >= kMaxQueuedEncodedBuffers) {
+            decoderOverflowDrops.fetch_add(1, std::memory_order_relaxed);
             return;
+        }
 
         GstBuffer *buffer = gst_buffer_new_allocate(nullptr, static_cast<gsize>(packet.size()), nullptr);
         if (!buffer) {
@@ -893,6 +980,53 @@ void Video::share(bool enabled)
 void Video::receive(QByteArray packet)
 {
     d->receive(std::move(packet));
+}
+
+QVariantMap Video::takeStats()
+{
+    QVariantMap stats;
+    const auto addCount = [&stats](const QString &key, std::atomic<quint64> &counter) {
+        stats.insert(key, QVariant::fromValue<qulonglong>(
+                              counter.exchange(0, std::memory_order_acq_rel)));
+    };
+    const auto addGauge = [&stats](const QString &key, int value) {
+        stats.insert(key, value);
+    };
+
+    addCount(QStringLiteral("video_capture_frames"), d->captureFrames);
+    addCount(QStringLiteral("video_encoded_frames"), d->encodedFrames);
+    addCount(QStringLiteral("video_tx_packets"), d->txPackets);
+    addCount(QStringLiteral("video_tx_bytes"), d->txBytes);
+    addCount(QStringLiteral("video_tx_dropped_packets"), d->txDroppedPackets);
+    addCount(QStringLiteral("video_rx_packets"), d->rxPackets);
+    addCount(QStringLiteral("video_rx_bytes"), d->rxBytes);
+    addCount(QStringLiteral("video_decoder_overflow_drops"), d->decoderOverflowDrops);
+    addCount(QStringLiteral("video_decoded_frames"), d->decodedFrames);
+    addCount(QStringLiteral("video_decode_queue_drops"), d->decodeQueueDrops);
+
+    addGauge(QStringLiteral("video_capture_width"),
+             d->captureWidth.load(std::memory_order_relaxed));
+    addGauge(QStringLiteral("video_capture_height"),
+             d->captureHeight.load(std::memory_order_relaxed));
+    addGauge(QStringLiteral("video_decode_width"),
+             d->decodeWidth.load(std::memory_order_relaxed));
+    addGauge(QStringLiteral("video_decode_height"),
+             d->decodeHeight.load(std::memory_order_relaxed));
+
+    guint backlog = 0;
+    if (d->capturePipeline) {
+        GstElement *queue = gst_bin_get_by_name(GST_BIN(d->capturePipeline), "capture-queue");
+        if (queue) {
+            g_object_get(queue, "current-level-buffers", &backlog, nullptr);
+            gst_object_unref(queue);
+        }
+    }
+    stats.insert(QStringLiteral("video_capture_backlog_frames"), static_cast<int>(backlog));
+    stats.insert(QStringLiteral("video_encoder_target_fps"), 30);
+    stats.insert(QStringLiteral("video_encoder_quantizer"), 16);
+    stats.insert(QStringLiteral("video_decode_max_width"), 2560);
+    stats.insert(QStringLiteral("video_decode_max_height"), 1440);
+    return stats;
 }
 
 #include "video.moc"

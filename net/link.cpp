@@ -15,7 +15,10 @@
 #include "../api.h"
 
 #include <QMetaObject>
+#include <QTimer>
+#include <QTcpSocket>
 #include <QString>
+#include <QVariantMap>
 
 #include <openssl/crypto.h>
 #include <openssl/ssl.h>
@@ -31,6 +34,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -42,6 +46,9 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <netinet/tcp.h>
+#endif
 #endif
 
 namespace {
@@ -70,6 +77,8 @@ constexpr std::size_t kVideoReceiveLimit = 24U * 1024U * 1024U;
 constexpr std::size_t kAudioQueueFrameLimit = 1024;
 constexpr std::size_t kVideoQueueFrameLimit = 512;
 constexpr char kAdmissionMagic[] = "BBL2";
+constexpr char kStatsMagic[] = "BBS1";
+constexpr int kStatsReplySize = 109;
 
 int lastSocketError()
 {
@@ -188,6 +197,29 @@ int laneForTrack(Track track)
 std::size_t maxFrameForTrack(Track track)
 {
     return laneForTrack(track) == 1 ? kVideoMaxFrame : kAudioMaxFrame;
+}
+
+struct TcpSnapshot {
+    bool available = false;
+    std::uint32_t rttMs = 0;
+    std::uint32_t retransmissions = 0;
+};
+
+TcpSnapshot tcpSnapshot(Socket socket)
+{
+    TcpSnapshot snapshot;
+#if defined(__linux__)
+    tcp_info info{};
+    socklen_t size = sizeof(info);
+    if (::getsockopt(socket, IPPROTO_TCP, TCP_INFO, &info, &size) == 0) {
+        snapshot.available = true;
+        snapshot.rttMs = (info.tcpi_rtt + 500U) / 1000U;
+        snapshot.retransmissions = info.tcpi_total_retrans;
+    }
+#else
+    (void)socket;
+#endif
+    return snapshot;
 }
 
 bool validTrackByte(quint8 value)
@@ -467,6 +499,13 @@ const char *stateName(Link::State state)
 } // namespace
 
 struct Link::Impl {
+    struct TrackCounters {
+        quint64 txBytes = 0;
+        quint64 rxBytes = 0;
+        quint64 txFrames = 0;
+        quint64 rxFrames = 0;
+    };
+
     struct Delivery {
         Track track;
         QByteArray payload;
@@ -476,15 +515,67 @@ struct Link::Impl {
         std::thread worker;
         std::deque<QByteArray> transmit;
         std::size_t transmitBytes = 0;
+        std::size_t transmitFrames = 0;
         std::deque<Delivery> receive;
         std::size_t receiveBytes = 0;
+        std::array<TrackCounters, 4> tracks{};
+        quint64 txBytes = 0;
+        quint64 rxBytes = 0;
+        quint64 txDrops = 0;
+        quint64 rxDrops = 0;
+        quint64 tcpRetransmissions = 0;
+        quint32 tcpRttMs = 0;
+        bool tcpAvailable = false;
         bool deliveryScheduled = false;
         bool connected = false;
         bool stateReported = false;
         Link::State state = Link::State::Connecting;
     };
 
-    explicit Impl(Link *owner) : q(owner) {}
+    explicit Impl(Link *owner)
+        : q(owner), probeTimer(new QTimer(owner)), probeTimeout(new QTimer(owner)),
+          probeSocket(new QTcpSocket(owner))
+    {
+        probeTimer->setInterval(3000);
+        probeTimeout->setSingleShot(true);
+        QObject::connect(probeTimer, &QTimer::timeout, q, [this] { startRelayProbe(); });
+        QObject::connect(probeTimeout, &QTimer::timeout, q, [this] {
+            clearRelaySnapshot();
+            probeResponse.clear();
+            probeSocket->abort();
+        });
+        QObject::connect(probeSocket, &QTcpSocket::connected, q, [this] {
+            QByteArray preface;
+            preface.reserve(static_cast<int>(kPrefaceSize));
+            preface.append(kStatsMagic, 4);
+            preface.append(char(1));
+            preface.append(char(0));
+            preface.append(sideB ? char(1) : char(0));
+            preface.append(relayToken);
+            probeResponse.clear();
+            probeSocket->write(preface);
+        });
+        QObject::connect(probeSocket, &QTcpSocket::readyRead, q, [this] {
+            probeResponse.append(probeSocket->readAll());
+            if (probeResponse.size() > kStatsReplySize) {
+                clearRelaySnapshot();
+                probeTimeout->stop();
+                probeSocket->abort();
+                return;
+            }
+            if (probeResponse.size() == kStatsReplySize) {
+                storeRelayReply(probeResponse);
+                probeTimeout->stop();
+                probeSocket->disconnectFromHost();
+            }
+        });
+        QObject::connect(probeSocket, &QTcpSocket::errorOccurred, q,
+                         [this](QAbstractSocket::SocketError) {
+            if (probeResponse.size() != kStatsReplySize)
+                clearRelaySnapshot();
+            probeTimeout->stop();
+        });
+    }
 
     Link *q;
     std::mutex mutex;
@@ -492,6 +583,23 @@ struct Link::Impl {
     std::array<Lane, 2> lanes;
     std::atomic_bool stopping{true};
     bool reportedOnline = false;
+    QTimer *probeTimer;
+    QTimer *probeTimeout;
+    QTcpSocket *probeSocket;
+    QString relayHost;
+    quint16 relayPort = 0;
+    QByteArray relayToken;
+    bool sideB = false;
+    bool probeActive = false;
+    QByteArray probeResponse;
+    QVariantMap relaySnapshot;
+    std::array<quint64, 4> relayForwardTotals{};
+    std::array<quint32, 4> relayRetransmissionTotals{};
+    std::array<bool, 4> relayRetransmissionAvailable{};
+    quint64 relayCpuTotalMs = 0;
+    std::chrono::steady_clock::time_point relayLastReply{};
+    bool relayHaveTotals = false;
+    bool relayUnread = false;
 
     static std::size_t deliveryCharge(const Delivery &delivery)
     {
@@ -506,6 +614,9 @@ struct Link::Impl {
             oldestFrame = lane.transmit.begin();
         if (oldestFrame != lane.transmit.end()) {
             lane.transmitBytes -= static_cast<std::size_t>(oldestFrame->size());
+            if (lane.transmitFrames > 0)
+                --lane.transmitFrames;
+            ++lane.txDrops;
             lane.transmit.erase(oldestFrame);
         }
     }
@@ -520,8 +631,195 @@ struct Link::Impl {
             oldestFrame = lane.receive.begin();
         if (oldestFrame != lane.receive.end()) {
             lane.receiveBytes -= deliveryCharge(*oldestFrame);
+            ++lane.rxDrops;
             lane.receive.erase(oldestFrame);
         }
+    }
+
+    void setRelayProbeActive(bool active)
+    {
+        probeActive = active;
+        if (!active) {
+            probeTimer->stop();
+            probeTimeout->stop();
+            probeSocket->abort();
+            probeResponse.clear();
+            relaySnapshot.clear();
+            relayUnread = false;
+            return;
+        }
+        if (!relayHost.isEmpty() && relayPort != 0) {
+            probeTimer->start();
+            startRelayProbe();
+        }
+    }
+
+    void startRelayProbe()
+    {
+        if (!probeActive || relayHost.isEmpty() || relayPort == 0
+            || probeSocket->state() != QAbstractSocket::UnconnectedState)
+            return;
+        probeResponse.clear();
+        probeTimeout->start(1800);
+        probeSocket->connectToHost(relayHost, relayPort);
+    }
+
+    static quint32 readU32(const char *bytes)
+    {
+        const auto *value = reinterpret_cast<const unsigned char *>(bytes);
+        return (static_cast<quint32>(value[0]) << 24U)
+            | (static_cast<quint32>(value[1]) << 16U)
+            | (static_cast<quint32>(value[2]) << 8U)
+            | static_cast<quint32>(value[3]);
+    }
+
+    static quint64 readU64(const char *bytes)
+    {
+        const auto *value = reinterpret_cast<const unsigned char *>(bytes);
+        quint64 result = 0;
+        for (int index = 0; index < 8; ++index)
+            result = (result << 8U) | value[index];
+        return result;
+    }
+
+    static bool parseRelayReply(const QByteArray &reply, QVariantMap &gauges,
+                                std::array<quint64, 4> &forwardTotals,
+                                std::array<quint32, 4> &retransmissionTotals,
+                                std::array<bool, 4> &retransmissionAvailable,
+                                quint64 &cpuTotalMs)
+    {
+        if (reply.size() != kStatsReplySize || reply.left(4) != QByteArray(kStatsMagic, 4)
+            || static_cast<unsigned char>(reply[4]) != 1)
+            return false;
+
+        int offset = 5;
+        int laneIndex = 0;
+        for (const QString &lane : {QStringLiteral("audio"), QStringLiteral("video")}) {
+            int endpointIndex = 0;
+            for (const QString &endpoint : {QStringLiteral("a"), QStringLiteral("b")}) {
+                const quint32 rtt = readU32(reply.constData() + offset);
+                offset += 4;
+                const quint32 retrans = readU32(reply.constData() + offset);
+                offset += 4;
+                const quint32 queued = readU32(reply.constData() + offset);
+                offset += 4;
+                const quint32 forwardQueued = readU32(reply.constData() + offset);
+                offset += 4;
+                if (rtt != std::numeric_limits<quint32>::max())
+                    gauges.insert(lane + QLatin1Char('_') + endpoint
+                                      + QStringLiteral("_rtt_ms"), rtt);
+                if (retrans != std::numeric_limits<quint32>::max()) {
+                    retransmissionTotals[laneIndex * 2 + endpointIndex] = retrans;
+                    retransmissionAvailable[laneIndex * 2 + endpointIndex] = true;
+                }
+                if (queued != std::numeric_limits<quint32>::max())
+                    gauges.insert(lane + QLatin1Char('_') + endpoint
+                                      + QStringLiteral("_send_queue_bytes"), queued);
+                gauges.insert(lane + QLatin1Char('_') + endpoint
+                                  + QStringLiteral("_forward_queue_bytes"), forwardQueued);
+                ++endpointIndex;
+            }
+            forwardTotals[laneIndex * 2] = readU64(reply.constData() + offset);
+            offset += 8;
+            forwardTotals[laneIndex * 2 + 1] = readU64(reply.constData() + offset);
+            offset += 8;
+            ++laneIndex;
+        }
+        cpuTotalMs = readU64(reply.constData() + offset);
+        offset += 8;
+        return offset == reply.size();
+    }
+
+    void clearRelaySnapshot()
+    {
+        relaySnapshot.clear();
+        relayUnread = false;
+    }
+
+    void storeRelayReply(const QByteArray &reply)
+    {
+        QVariantMap gauges;
+        std::array<quint64, 4> forwardTotals{};
+        std::array<quint32, 4> retransmissionTotals{};
+        std::array<bool, 4> retransmissionAvailable{};
+        quint64 cpuTotalMs = 0;
+        if (!parseRelayReply(reply, gauges, forwardTotals, retransmissionTotals,
+                             retransmissionAvailable, cpuTotalMs)) {
+            clearRelaySnapshot();
+            return;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        quint64 intervalMs = 0;
+        if (relayHaveTotals) {
+            intervalMs = static_cast<quint64>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - relayLastReply).count());
+        }
+        const std::array<QString, 2> laneNames{
+            QStringLiteral("audio"), QStringLiteral("video")};
+        for (int lane = 0; lane < 2; ++lane) {
+            const QString &name = laneNames[static_cast<std::size_t>(lane)];
+            const quint64 abTotal = forwardTotals[static_cast<std::size_t>(lane * 2)];
+            const quint64 baTotal = forwardTotals[static_cast<std::size_t>(lane * 2 + 1)];
+            const quint64 abDelta = relayHaveTotals && abTotal >= relayForwardTotals[lane * 2]
+                ? abTotal - relayForwardTotals[lane * 2] : (relayHaveTotals ? abTotal : 0);
+            const quint64 baDelta = relayHaveTotals && baTotal >= relayForwardTotals[lane * 2 + 1]
+                ? baTotal - relayForwardTotals[lane * 2 + 1]
+                : (relayHaveTotals ? baTotal : 0);
+            gauges.insert(name + QStringLiteral("_forward_ab_bytes"), QVariant::fromValue(abDelta));
+            gauges.insert(name + QStringLiteral("_forward_ba_bytes"), QVariant::fromValue(baDelta));
+            for (int endpoint = 0; endpoint < 2; ++endpoint) {
+                const int index = lane * 2 + endpoint;
+                if (!retransmissionAvailable[static_cast<std::size_t>(index)])
+                    continue;
+                const quint32 total = retransmissionTotals[static_cast<std::size_t>(index)];
+                const quint32 delta = relayHaveTotals
+                        && relayRetransmissionAvailable[static_cast<std::size_t>(index)]
+                        && total >= relayRetransmissionTotals[index]
+                    ? total - relayRetransmissionTotals[index]
+                    : (relayHaveTotals && relayRetransmissionAvailable[static_cast<std::size_t>(index)]
+                           ? total : 0);
+                const QString endpointName = name + QLatin1Char('_')
+                    + (endpoint == 0 ? QStringLiteral("a") : QStringLiteral("b"));
+                gauges.insert(endpointName + QStringLiteral("_retrans"), delta);
+            }
+        }
+        if (relayHaveTotals && intervalMs > 0 && cpuTotalMs >= relayCpuTotalMs) {
+            const double cpuPercent =
+                static_cast<double>(cpuTotalMs - relayCpuTotalMs) * 100.0
+                / static_cast<double>(intervalMs);
+            gauges.insert(QStringLiteral("relay_cpu_percent"), cpuPercent);
+        }
+        gauges.insert(QStringLiteral("relay_sample_new"), true);
+        gauges.insert(QStringLiteral("relay_sample_interval_ms"),
+                      QVariant::fromValue(intervalMs));
+        gauges.insert(QStringLiteral("relay_sample_age_ms"), 0);
+        relaySnapshot = std::move(gauges);
+        relayForwardTotals = forwardTotals;
+        relayRetransmissionTotals = retransmissionTotals;
+        relayRetransmissionAvailable = retransmissionAvailable;
+        relayCpuTotalMs = cpuTotalMs;
+        relayLastReply = now;
+        relayHaveTotals = true;
+        relayUnread = true;
+    }
+
+    void sampleTcpInfo(int laneIndex, Socket socket, quint32 &previousRetrans,
+                       bool &havePreviousRetrans)
+    {
+        const TcpSnapshot info = tcpSnapshot(socket);
+        std::lock_guard<std::mutex> lock(mutex);
+        Lane &lane = lanes[laneIndex];
+        lane.tcpAvailable = info.available;
+        if (!info.available) {
+            havePreviousRetrans = false;
+            return;
+        }
+        lane.tcpRttMs = info.rttMs;
+        if (havePreviousRetrans && info.retransmissions >= previousRetrans)
+            lane.tcpRetransmissions += info.retransmissions - previousRetrans;
+        previousRetrans = info.retransmissions;
+        havePreviousRetrans = true;
     }
 
     void reportLaneState(int laneIndex, Link::State state)
@@ -563,6 +861,8 @@ struct Link::Impl {
         }
         if (changed) {
             QMetaObject::invokeMethod(q, [owner = q, nowOnline] {
+                if (owner->d)
+                    owner->d->setRelayProbeActive(nowOnline);
                 emit owner->online(nowOnline);
             }, Qt::QueuedConnection);
         }
@@ -665,6 +965,15 @@ struct Link::Impl {
             input.remove(0, static_cast<int>(total));
             if (!queueDelivery(laneIndex, track, std::move(payload)))
                 return false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                TrackCounters &counters = lanes[laneIndex].tracks[trackValue];
+                counters.rxBytes += length;
+                if (laneIndex == 0)
+                    lanes[laneIndex].rxBytes += length;
+                if (length > 0)
+                    ++counters.rxFrames;
+            }
         }
         return true;
     }
@@ -758,6 +1067,9 @@ struct Link::Impl {
         reportLaneState(laneIndex, Link::State::Connected);
         updateConnection(laneIndex, true);
         bool good = true;
+        quint32 previousRetransmissions = 0;
+        bool havePreviousRetransmissions = false;
+        auto nextTcpSample = std::chrono::steady_clock::now();
         QByteArray input;
         input.reserve(64 * 1024);
         QByteArray currentFrame;
@@ -767,6 +1079,12 @@ struct Link::Impl {
         short writeInterest = kPollWrite;
 
         while (!stopping.load(std::memory_order_relaxed) && good) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= nextTcpSample) {
+                sampleTcpInfo(laneIndex, socket, previousRetransmissions,
+                              havePreviousRetransmissions);
+                nextTcpSample = now + std::chrono::seconds(1);
+            }
             bool hasQueued = !currentFrame.isEmpty();
             if (!hasQueued) {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -844,6 +1162,18 @@ struct Link::Impl {
                                 std::lock_guard<std::mutex> lock(mutex);
                                 lanes[laneIndex].transmitBytes -=
                                     static_cast<std::size_t>(currentFrame.size());
+                                if (lanes[laneIndex].transmitFrames > 0)
+                                    --lanes[laneIndex].transmitFrames;
+                                const quint8 trackValue =
+                                    static_cast<quint8>(currentFrame.at(0));
+                                const quint64 payloadBytes =
+                                    static_cast<quint64>(currentFrame.size() - 5);
+                                TrackCounters &counters = lanes[laneIndex].tracks[trackValue];
+                                counters.txBytes += payloadBytes;
+                                if (laneIndex == 0)
+                                    lanes[laneIndex].txBytes += payloadBytes;
+                                if (payloadBytes > 0)
+                                    ++counters.txFrames;
                             }
                             currentFrame.clear();
                             writeOffset = 0;
@@ -866,6 +1196,10 @@ struct Link::Impl {
         if (!currentFrame.isEmpty()) {
             std::lock_guard<std::mutex> lock(mutex);
             lanes[laneIndex].transmitBytes -= static_cast<std::size_t>(currentFrame.size());
+            if (lanes[laneIndex].transmitFrames > 0)
+                --lanes[laneIndex].transmitFrames;
+            if (laneIndex == 1 && currentFrame.size() > 5)
+                ++lanes[laneIndex].txDrops;
         }
         SSL_free(ssl);
         SSL_CTX_free(context);
@@ -873,6 +1207,10 @@ struct Link::Impl {
         updateConnection(laneIndex, false);
         if (!stopping.load(std::memory_order_relaxed))
             reportLaneState(laneIndex, Link::State::RelayDisconnected);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            lanes[laneIndex].tcpAvailable = false;
+        }
     }
 
     void laneMain(int laneIndex, QString workerHost, quint16 workerPort,
@@ -919,8 +1257,17 @@ struct Link::Impl {
                 lane.connected = false;
                 lane.transmit.clear();
                 lane.transmitBytes = 0;
+                lane.transmitFrames = 0;
                 lane.receive.clear();
                 lane.receiveBytes = 0;
+                lane.tracks = {};
+                lane.txBytes = 0;
+                lane.rxBytes = 0;
+                lane.txDrops = 0;
+                lane.rxDrops = 0;
+                lane.tcpRetransmissions = 0;
+                lane.tcpRttMs = 0;
+                lane.tcpAvailable = false;
                 lane.deliveryScheduled = false;
             }
         }
@@ -929,6 +1276,8 @@ struct Link::Impl {
             QMetaObject::invokeMethod(q, [owner = q] { emit owner->online(false); },
                                       Qt::QueuedConnection);
         }
+        if (probeTimer)
+            setRelayProbeActive(false);
     }
 };
 
@@ -974,6 +1323,18 @@ void Link::start(QString host, quint16 port, QString token, QString key, bool si
     std::array<unsigned char, 32> psk{};
     std::memcpy(psk.data(), decodedKey.constData(), psk.size());
     const QString relayHost = host.trimmed();
+    d->relaySnapshot.clear();
+    d->relayForwardTotals = {};
+    d->relayRetransmissionTotals = {};
+    d->relayRetransmissionAvailable = {};
+    d->relayCpuTotalMs = 0;
+    d->relayLastReply = {};
+    d->relayHaveTotals = false;
+    d->relayUnread = false;
+    d->relayHost = relayHost;
+    d->relayPort = port;
+    d->relayToken = normalizedToken;
+    d->sideB = sideB;
     d->stopping.store(false, std::memory_order_relaxed);
     for (int lane = 0; lane < 2; ++lane) {
         d->lanes[lane].worker = std::thread([impl = d, lane, host = relayHost,
@@ -987,6 +1348,84 @@ void Link::start(QString host, quint16 port, QString token, QString key, bool si
     OPENSSL_cleanse(decodedKey.data(), static_cast<std::size_t>(decodedKey.size()));
     keyBytes.fill('\0');
     key.fill(QChar('\0'));
+}
+
+QVariantMap Link::takeStats()
+{
+    QVariantMap result;
+    std::lock_guard<std::mutex> lock(d->mutex);
+    const auto addTrack = [&result](const QString &prefix, Impl::TrackCounters &counters) {
+        result.insert(prefix + QStringLiteral("_tx_bytes"), QVariant::fromValue(counters.txBytes));
+        result.insert(prefix + QStringLiteral("_rx_bytes"), QVariant::fromValue(counters.rxBytes));
+        result.insert(prefix + QStringLiteral("_tx_frames"), QVariant::fromValue(counters.txFrames));
+        result.insert(prefix + QStringLiteral("_rx_frames"), QVariant::fromValue(counters.rxFrames));
+        counters = {};
+    };
+    Impl::Lane &audioLane = d->lanes[0];
+    Impl::Lane &videoLane = d->lanes[1];
+    addTrack(QStringLiteral("voice"), audioLane.tracks[static_cast<int>(Track::Voice)]);
+    addTrack(QStringLiteral("system"), audioLane.tracks[static_cast<int>(Track::System)]);
+    addTrack(QStringLiteral("video"), videoLane.tracks[static_cast<int>(Track::Video)]);
+    result.insert(QStringLiteral("audio_tx_bytes"), QVariant::fromValue(audioLane.txBytes));
+    result.insert(QStringLiteral("audio_rx_bytes"), QVariant::fromValue(audioLane.rxBytes));
+    result.insert(QStringLiteral("audio_tx_queue_bytes"),
+                  QVariant::fromValue(static_cast<quint64>(audioLane.transmitBytes)));
+    result.insert(QStringLiteral("audio_tx_queue_frames"),
+                  QVariant::fromValue(static_cast<quint64>(audioLane.transmitFrames)));
+    result.insert(QStringLiteral("audio_rx_queue_bytes"),
+                  QVariant::fromValue(static_cast<quint64>(audioLane.receiveBytes)));
+    result.insert(QStringLiteral("audio_rx_queue_frames"),
+                  QVariant::fromValue(static_cast<quint64>(audioLane.receive.size())));
+    result.insert(QStringLiteral("video_tx_queue_bytes"),
+                  QVariant::fromValue(static_cast<quint64>(videoLane.transmitBytes)));
+    result.insert(QStringLiteral("video_tx_queue_frames"),
+                  QVariant::fromValue(static_cast<quint64>(videoLane.transmitFrames)));
+    result.insert(QStringLiteral("video_rx_queue_bytes"),
+                  QVariant::fromValue(static_cast<quint64>(videoLane.receiveBytes)));
+    result.insert(QStringLiteral("video_rx_queue_frames"),
+                  QVariant::fromValue(static_cast<quint64>(videoLane.receive.size())));
+    result.insert(QStringLiteral("video_tx_drops"), QVariant::fromValue(videoLane.txDrops));
+    result.insert(QStringLiteral("video_rx_drops"), QVariant::fromValue(videoLane.rxDrops));
+    if (audioLane.tcpAvailable) {
+        result.insert(QStringLiteral("audio_tcp_rtt_ms"), audioLane.tcpRttMs);
+        result.insert(QStringLiteral("audio_tcp_retrans"),
+                      QVariant::fromValue(audioLane.tcpRetransmissions));
+    }
+    if (videoLane.tcpAvailable) {
+        result.insert(QStringLiteral("video_tcp_rtt_ms"), videoLane.tcpRttMs);
+        result.insert(QStringLiteral("video_tcp_retrans"),
+                      QVariant::fromValue(videoLane.tcpRetransmissions));
+    }
+    audioLane.txDrops = 0;
+    audioLane.rxDrops = 0;
+    audioLane.txBytes = 0;
+    audioLane.rxBytes = 0;
+    videoLane.txDrops = 0;
+    videoLane.rxDrops = 0;
+    audioLane.tcpRetransmissions = 0;
+    videoLane.tcpRetransmissions = 0;
+    if (!d->relaySnapshot.isEmpty()) {
+        QVariantMap relay = d->relaySnapshot;
+        const bool fresh = d->relayUnread;
+        const quint64 ageMs = static_cast<quint64>(
+            std::max<std::int64_t>(0,
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - d->relayLastReply).count()));
+        relay.insert(QStringLiteral("relay_sample_new"), fresh);
+        relay.insert(QStringLiteral("relay_sample_age_ms"), QVariant::fromValue(ageMs));
+        if (!fresh) {
+            for (const QString &lane : {QStringLiteral("audio"), QStringLiteral("video")}) {
+                relay.insert(lane + QStringLiteral("_forward_ab_bytes"), QVariant::fromValue(0ULL));
+                relay.insert(lane + QStringLiteral("_forward_ba_bytes"), QVariant::fromValue(0ULL));
+                for (const QString &endpoint : {QStringLiteral("a"), QStringLiteral("b")})
+                    relay.insert(lane + QLatin1Char('_') + endpoint
+                                     + QStringLiteral("_retrans"), 0);
+            }
+        }
+        d->relayUnread = false;
+        result.insert(QStringLiteral("relay"), relay);
+    }
+    return result;
 }
 
 void Link::send(Track track, QByteArray payload)
@@ -1038,9 +1477,12 @@ void Link::send(Track track, QByteArray payload)
             if (lane.transmitBytes + static_cast<std::size_t>(frame.size()) <= limit
                 && lane.transmit.size() < frameLimit) {
                 lane.transmitBytes += static_cast<std::size_t>(frame.size());
+                ++lane.transmitFrames;
                 lane.transmit.push_back(std::move(frame));
                 accepted = true;
             }
+            if (!accepted && laneIndex == 1 && payloadSize > 0)
+                ++lane.txDrops;
         }
     }
     if (!accepted) {

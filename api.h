@@ -4,6 +4,7 @@
 #include <QByteArray>
 #include <QImage>
 #include <QString>
+#include <QVariantMap>
 
 enum class Track : quint8 { Control, Video, Voice, System };
 
@@ -31,6 +32,7 @@ public:
 
     void start(QString host, quint16 port, QString token, QString key, bool sideB);
     void send(Track track, QByteArray packet);
+    QVariantMap takeStats();
 
 signals:
     void error(QString message);
@@ -51,6 +53,7 @@ public:
 
     void share(bool enabled);
     void receive(QByteArray packet);
+    QVariantMap takeStats();
 
 signals:
     void error(QString message);
@@ -73,6 +76,7 @@ public:
     void systemAudio(bool enabled);
     void volume(float voice, float system);
     void receive(Track track, QByteArray packet);
+    QVariantMap takeStats();
 
 signals:
     void error(QString message);
