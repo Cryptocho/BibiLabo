@@ -38,8 +38,9 @@ fi
 cp "$scanner" "$stage/gst-plugin-scanner.exe"
 
 # Resolve recursive PE dependencies from the UCRT64 prefix into the app directory.
+mingw_prefix_native=$(cygpath -m "$MINGW_PREFIX" | tr '[:upper:]' '[:lower:]')
 copy_prefix_dependencies() {
-    local binary_path=$1 output line dependency library unix_path
+    local binary_path=$1 output line dependency library dependency_native unix_path
     output=$(ntldd -R "$binary_path")
     while IFS= read -r line; do
         [[ "$line" == *' => '* ]] || continue
@@ -56,7 +57,8 @@ copy_prefix_dependencies() {
             return 1
         fi
         unix_path=$(cygpath -u "$dependency")
-        if [[ -f "$unix_path" && "$unix_path" == "$MINGW_PREFIX/"* ]]; then
+        dependency_native=$(cygpath -m "$dependency" | tr '[:upper:]' '[:lower:]')
+        if [[ -f "$unix_path" && "$dependency_native" == "$mingw_prefix_native/"* ]]; then
             cp -n "$unix_path" "$stage/"
         fi
     done <<< "$output"
