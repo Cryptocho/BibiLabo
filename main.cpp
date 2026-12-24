@@ -9,6 +9,7 @@
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlError>
 #include <QStringList>
 #include <QTimer>
 #include <QTextStream>
@@ -297,11 +298,21 @@ int main(int argc, char *argv[])
                     token, key,
                     side == QStringLiteral("B"));
     QQmlApplicationEngine engine;
+    if (smokeTest) {
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine,
+                         [](const QList<QQmlError> &warnings) {
+            for (const QQmlError &warning : warnings)
+                QTextStream(stderr) << warning.toString() << '\n';
+        });
+    }
     engine.rootContext()->setContextProperty(QStringLiteral("session"), &session);
     launchUi(engine);
     if (engine.rootObjects().isEmpty()) {
-        if (smokeTest)
+        if (smokeTest) {
             QTextStream(stderr) << "QML smoke test failed to create the root window.\n";
+            for (const QString &path : engine.importPathList())
+                QTextStream(stderr) << "QML import path: " << path << '\n';
+        }
         return 1;
     }
     if (smokeTest) {

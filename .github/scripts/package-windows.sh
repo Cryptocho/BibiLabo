@@ -64,9 +64,10 @@ copy_prefix_dependencies() {
     done <<< "$output"
 }
 
-while IFS= read -r -d '' file; do
+for file in "$stage/bibilabo.exe" "$stage/gst-plugin-scanner.exe" \
+    "$stage"/lib/gstreamer-1.0/*.dll; do
     copy_prefix_dependencies "$file"
-done < <(find "$stage" -type f \( -iname '*.dll' -o -iname '*.exe' \) -print0)
+done
 
 # Use synthetic sidecar credentials only for smoke testing; never upload them.
 cat > "$stage/B.env" <<'EOF'
